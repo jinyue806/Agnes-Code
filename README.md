@@ -27,11 +27,13 @@ products: neither entry replaces the other.
 
 三种方式（登录时三选一）：
 
-1. **浏览器登录（推荐，多账号最省事）**——插件拉起一个专用浏览器窗口（Edge 优先，找不到用 Chrome）：每次登录都用全新 profile，等价无痕，不读也不碰你日常浏览器的登录态；窗口里登录 [app.agnes-ai.com](https://app.agnes-ai.com/login)，登录成功后插件从页面 `localStorage` 收割会话、用模型目录校验，然后自动关窗并删掉 profile。换账号只需再登一次，每个账号在 magpie 里各占一格。可配 `AGNES_CODE_BROWSER` 指定浏览器可执行文件、`AGNES_CODE_BROWSER_PROFILE` 改 profile 根目录（默认 `%LOCALAPPDATA%\magpie\agnes-code\browser-profiles`）。
+1. **浏览器登录（推荐，多账号最省事）**——插件拉起一个专用浏览器窗口（Edge 优先，找不到用 Chrome）：每次登录都用全新 profile，等价无痕，不读也不碰你日常浏览器的登录态；窗口里登录 [app.agnes-ai.com](https://app.agnes-ai.com/login)，登录成功后插件从页面 `localStorage`、网络请求和 Cookie 收割会话、用模型目录校验，然后自动关窗并删掉 profile。换账号只需再登一次，每个账号在 magpie 里各占一格。可配 `AGNES_CODE_BROWSER` 指定浏览器可执行文件、`AGNES_CODE_BROWSER_PROFILE` 改 profile 根目录（默认 `%LOCALAPPDATA%\magpie\agnes-code\browser-profiles`）。
+   - 调试通道用 `--remote-debugging-port`（随机端口、仅绑 127.0.0.1），不用 `--remote-debugging-pipe`：后者会让页面 `navigator.webdriver === true`，Google 账号登录被判「此浏览器或应用可能不安全」直接拒登（2026-12-02 A/B 实测）。
+   - 只想要一个账号、懒得开窗：粘网页登录后的 `token`（DevTools → Application → Cookies → app.agnes-ai.com → `token`）走第三种方式。日常 Edge 正在运行时没法直接复制它的 profile（Cookies 库被锁 + App-Bound 加密），所以要复用登录态只推荐这条粘贴路。
 2. **读取 Agnes Code 桌面端登录态**——本机装有 Agnes Code 桌面版并登录过即可，不用填任何东西。没装/没登录时这一步会给出 [Agnes Code 官网页](https://agnes-ai.com/agnescode) 链接并自动等待：装好登录后自动完成，不用回来点按钮。本机已有数据但读不出来（登录已过期、DPAPI 解不开、会话里没有 accessToken）会直接说明原因，打开桌面端登录或修好后同样自动完成。插件按 Chrome 同款方案解出会话（`Local State` 的 DPAPI 包裹 AES 主密钥 → 解 `code-auth-session.v1` 的 AES-256-GCM），只在本机、当前 Windows 用户下可解，凭据不外传：
    - Windows：`%APPDATA%\AgnesCode\`；macOS：`~/Library/Application Support/AgnesCode/`（仅粘贴方式）；Linux：`~/.config/AgnesCode/`（仅粘贴方式）。
    - 会话 JWT 过期会提示打开 Agnes Code 重新登录后重试（桌面端负责续期）。
-3. **粘贴 accessToken**——从桌面端会话里复制 JWT（`eyJ…`）；可选填用户名便于区分账号。
+3. **粘贴 accessToken / 网页 token**——桌面端会话里的 JWT，或网页登录后 `app.agnes-ai.com` 的 `token` Cookie 值（JWT 形状），两者都按 Bearer 用；可选填用户名便于区分账号。
 
 每个账号登录一次即得一个 magpie 账号，可多账号故障切换。凭据保存在 magpie 的 `plugin-auth.json`（权限 600），不上传。
 

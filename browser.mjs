@@ -1,17 +1,19 @@
 // Agnes Code 网页登录的浏览器收割（CDP 管道客户端，移植自 astudio/browser.mjs，
 // 后者整体移植自 mclaw/browser.mjs 与 gcp-ai 插件，MIT）。
 //
-// Edge/Chrome 以 --remote-debugging-pipe 启动：CDP 走本进程的 fd 3/4（NUL 分隔
-// JSON），不监听任何 TCP 端口，机器上其他进程碰不到这个浏览器会话。每次登录用
-// 全新 profile（随机子目录），绝不复用旧登录态——换账号登录、会话被吊销后重登
-// 都不会捡到上一次的 Cookie；登录收尾后目录即删（会话已进 magpie 的账号凭据，
-// 浏览器目录只是第二份凭据副本）。
+// Edge/Chrome 以 --remote-debugging-port（随机端口，仅绑 127.0.0.1）启动，CDP
+// 走本机回环的 WebSocket。不能用 --remote-debugging-pipe：那个通道会让页面里的
+// navigator.webdriver 变成 true，Google 账号登录会被判「浏览器或应用可能不安全」
+// 而拒登。每次登录用全新 profile（随机子目录），绝不复用旧登录态——换账号登录、
+// 会话被吊销后重登都不会捡到上一次的 Cookie；登录收尾后目录即删（会话已进
+// magpie 的账号凭据，浏览器目录只是第二份凭据副本）。
 //
 // Agnes Code 网页版（app.agnes-ai.com，Next.js）登录成功后把会话写进
 // localStorage：token（Bearer 用的 JWT）、userinfo（JSON，含显示名/uid）。
 import { spawn } from "node:child_process"
 import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { createHash, randomBytes } from "node:crypto"
+import { createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
 import { join, dirname, resolve } from "node:path"
 
@@ -75,7 +77,7 @@ async function claimProfileLock(profilePath) {
   }
 }
 
-// ---------------------------------------------------------------- CDP 管道客户端
+// ---------------------------------------------------------------- CDP 端口客户端
 
 const timeoutError = (message) => Object.assign(new Error(message), { name: "TimeoutError" })
 // 超时提示按量级选单位：不足 1 分钟说「45 秒」，别渲染成「0 分钟」。
@@ -83,49 +85,57 @@ const durationLabel = (ms) => (ms >= 60_000
   ? `${Math.round(ms / 60_000)} 分钟`
   : `${Math.max(1, Math.round(ms / 1000))} 秒`)
 
-// Chrome 每写完一个 JSON 消息跟一个 NUL。
-class Pipe {
-  constructor(child) {
-    this.child = child
-    this.toChrome = child.stdio[3]
-    this.fromChrome = child.stdio[4]
-    this.buffer = ""
+// 不用 --remote-debugging-pipe：pipe 会让 navigator.webdriver === true，Google
+// OAuth 据此判定「此浏览器或应用可能不安全」直接拒登（2026-12-02 A/B 实测：同一套
+// 启动参数换成 --remote-debugging-port 后 webdriver === false）。端口只绑 127.0.0.1、
+// 每次随机，浏览器一关端口随之消失。
+const freePort = () => new Promise((resolve, reject) => {
+  const server = createServer()
+  server.once("error", reject)
+  server.listen(0, "127.0.0.1", () => {
+    const { port } = server.address()
+    server.close(() => resolve(port))
+  })
+})
+
+class CdpSocket {
+  constructor(url) {
     this.nextId = 1
     this.pending = new Map()
     this.events = new Map()
     this.closed = false
     this.closedReason = "浏览器已关闭"
-    this.fromChrome.setEncoding("utf8")
-    this.fromChrome.on("data", (chunk) => this.read(chunk))
-    this.fromChrome.on("end", () => this.shut("浏览器关闭了调试连接"))
-    this.fromChrome.on("error", () => this.shut("浏览器关闭了调试连接"))
-    this.toChrome.on("error", () => this.shut("浏览器关闭了调试连接"))
-    child.once("exit", (code) => this.shut(`浏览器已退出（${code ?? "signal"}）`))
+    this.socket = new WebSocket(url)
+    this.socket.addEventListener("message", (event) => this.read(event.data))
+    this.socket.addEventListener("close", () => this.shut("浏览器关闭了调试连接"))
+    this.socket.addEventListener("error", () => this.shut("浏览器关闭了调试连接"))
+    this.ready = new Promise((resolve, reject) => {
+      this.socket.addEventListener("open", () => resolve(), { once: true })
+      this.socket.addEventListener("error", () => reject(new Error("调试端口连接失败")), { once: true })
+    })
+    this.ready.catch(() => {})
   }
 
-  read(chunk) {
-    this.buffer += chunk
-    for (let end = this.buffer.indexOf("\0"); end >= 0; end = this.buffer.indexOf("\0")) {
-      const raw = this.buffer.slice(0, end)
-      this.buffer = this.buffer.slice(end + 1)
-      let message
-      try { message = JSON.parse(raw) } catch { continue }
-      if (message.id === undefined) {
-        for (const listener of this.events.get(`${message.sessionId ?? ""}:${message.method}`) ?? []) listener(message.params ?? {})
-        continue
-      }
-      const pending = this.pending.get(message.id)
-      if (!pending) continue
-      this.pending.delete(message.id)
-      if (message.error) pending.reject(new Error(message.error.message ?? "浏览器拒绝了该命令"))
-      else pending.resolve(message.result ?? {})
+  read(data) {
+    const raw = typeof data === "string" ? data : Buffer.from(data).toString("utf8")
+    let message
+    try { message = JSON.parse(raw) } catch { return }
+    if (message.id === undefined) {
+      for (const listener of this.events.get(`${message.sessionId ?? ""}:${message.method}`) ?? []) listener(message.params ?? {})
+      return
     }
+    const pending = this.pending.get(message.id)
+    if (!pending) return
+    this.pending.delete(message.id)
+    if (message.error) pending.reject(new Error(message.error.message ?? "浏览器拒绝了该命令"))
+    else pending.resolve(message.result ?? {})
   }
 
   shut(reason) {
     if (this.closed) return
     this.closed = true
     this.closedReason = reason
+    this.socket.close()
     for (const { reject } of this.pending.values()) reject(new Error(reason))
     this.pending.clear()
   }
@@ -136,7 +146,10 @@ class Pipe {
     const message = { id, method, params, ...(sessionId ? { sessionId } : {}) }
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
-      this.toChrome.write(JSON.stringify(message) + "\0")
+      this.ready.then(() => {
+        if (this.closed) return reject(new Error(this.closedReason))
+        try { this.socket.send(JSON.stringify(message)) } catch (error) { this.pending.delete(id); reject(error) }
+      }, reject)
     })
   }
 }
@@ -226,26 +239,50 @@ export class Browser {
   }
 }
 
-function launch(executable, args, { timeout = 30000 } = {}) {
-  const child = spawn(executable, [...args, "--remote-debugging-pipe"], {
-    stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
-    detached: false,
-  })
-  const connection = new Pipe(child)
+async function endpointFor(port, child, timeout) {
+  const deadline = Date.now() + timeout
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`浏览器已退出（${child.exitCode ?? child.signalCode}）`)
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1000) })
+      if (res.ok) {
+        const info = await res.json()
+        if (info.webSocketDebuggerUrl) return info.webSocketDebuggerUrl
+      }
+    } catch {}
+    await sleep(100)
+  }
+  throw timeoutError("浏览器调试端口没有就绪")
+}
+
+async function launch(executable, args, { timeout = 30000 } = {}) {
+  const port = await freePort()
+  const child = spawn(executable, [
+    ...args,
+    `--remote-debugging-port=${port}`,
+    "--remote-debugging-address=127.0.0.1",
+  ], { stdio: "ignore", detached: false })
   const failed = new Promise((_, reject) => {
     child.once("error", (error) => {
-      connection.shut("浏览器无法启动")
       reject(error.code === "ENOENT"
         ? new Error("找不到浏览器；请安装 Edge/Chrome，或用 AGNES_CODE_BROWSER 指到可执行文件")
         : new Error(`浏览器无法启动：${error.message}`))
     })
-    child.once("exit", (code) => {
-      connection.shut(`浏览器已退出（${code ?? "signal"}）`)
-    })
   })
   failed.catch(() => {})
-  const browser = new Browser(child, connection)
-  return Promise.race([browser.firstPage(timeout).then((page) => ({ browser, page })), failed])
+  try {
+    const endpoint = await Promise.race([endpointFor(port, child, timeout), failed])
+    const connection = new CdpSocket(endpoint)
+    await Promise.race([connection.ready, failed])
+    child.once("exit", (code) => connection.shut(`浏览器已退出（${code ?? "signal"}）`))
+    const browser = new Browser(child, connection)
+    return await Promise.race([browser.firstPage(timeout).then((page) => ({ browser, page })), failed])
+  } catch (error) {
+    child.kill("SIGKILL")
+    throw error
+  }
 }
 
 // ---------------------------------------------------------------- 浏览器定位
