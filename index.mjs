@@ -419,7 +419,7 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
             return {
               url: "",
               opened: true, // 浏览器已由本插件弹出，宿主不要再开 url
-              instructions: "已弹出专用浏览器窗口（Edge/Chrome，独立 profile）：请在里面登录 Agnes 账号，登录成功后本流程自动继续。",
+              instructions: "已弹出专用浏览器窗口（Edge/Chrome，独立 profile，未登录状态）：请在这个新窗口里登录 Agnes 账号——不要用你日常的浏览器窗口，那边登录不会被这里看到。登录成功后本流程自动继续。",
               method: "auto",
               async callback(_code, { signal: callbackSignal } = {}) {
                 if (callbackSignal?.aborted) onAbort()

@@ -727,3 +727,24 @@ test("harvest falls back to the token cookie when nothing is in localStorage", a
   const found = await harvestAgnesCodeSession(page)
   assert.equal(found.session.token, "jwt.cookie")
 })
+
+test("harvest prefers the bearer token captured from Agnes API requests", async () => {
+  const { watchBearerTokens, harvestAgnesCodeSession } = await import("./browser.mjs")
+  let listener
+  const page = {
+    send: async () => ({}),
+    on: (method, fn) => { listener = fn; return () => {} },
+    connection: { send: async () => ({ cookies: [] }) },
+  }
+  const watcher = watchBearerTokens(page)
+  listener({ request: { url: "https://api-agnes-code.agnes-ai.com/v2/models", headers: { authorization: "Bearer net-token" } } })
+  listener({ request: { url: "https://evil.example/x", headers: { authorization: "Bearer evil" } } })
+  assert.equal(watcher.token, "net-token")
+
+  page.send = async (_method, params) => {
+    if (String(params?.expression ?? "").includes("location.href")) return { result: { value: "https://app.agnes-ai.com/login" } }
+    return { result: { value: undefined } }
+  }
+  const found = await harvestAgnesCodeSession(page, watcher)
+  assert.equal(found.session.token, "net-token")
+})

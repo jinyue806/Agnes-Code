@@ -157,6 +157,18 @@ class Page {
     return this.closed || this.connection.closed
   }
 
+  // 订阅该页面会话的 CDP 事件；返回退订函数。
+  on(method, listener) {
+    const key = `${this.sessionId}:${method}`
+    const list = this.connection.events.get(key) ?? []
+    list.push(listener)
+    this.connection.events.set(key, list)
+    return () => {
+      const current = this.connection.events.get(key) ?? []
+      this.connection.events.set(key, current.filter((item) => item !== listener))
+    }
+  }
+
   async close() {
     if (this.closed) return
     this.closed = true
@@ -327,6 +339,23 @@ const isAgnesCookie = (domain) => {
   return d === "app.agnes-ai.com" || d === "agnes-ai.com" || d.endsWith(".agnes-ai.com")
 }
 
+const AGNES_API = /^https:\/\/api(-agnes-code)?\.agnes-ai\.com\//i
+
+/** 从页面发出的 API 请求里截 Bearer token。登录成功后页面一定会带 token 调
+ *  Agnes API，这比盯某个 localStorage 键名稳——键名是登录页的实现细节，改版即失效。 */
+export function watchBearerTokens(page) {
+  const state = { token: "" }
+  page.send("Network.enable").catch(() => {})
+  page.on("Network.requestWillBeSent", ({ request } = {}) => {
+    if (!AGNES_API.test(String(request?.url ?? ""))) return
+    const headers = request?.headers ?? {}
+    const raw = headers.Authorization ?? headers.authorization ?? headers.AUTHORIZATION
+    const match = typeof raw === "string" ? raw.match(/^Bearer\s+(\S+)\s*$/i) : null
+    if (match) state.token = match[1]
+  })
+  return state
+}
+
 // 网页登录成功后由持久化包装器写入 Agnes 会话：localStorage 的 token 键与 cookie
 // token 各一份（换发 Google/Apple 凭据之后才写）。注意 localStorage 的 credential
 // 键存的是**登录方的**凭据（Google 的 access_token），不是 Agnes 会话，不能当凭据用。
@@ -340,13 +369,16 @@ async function readStoredToken(page) {
 
 /** 读 Agnes Code 网页会话（token + userinfo）。
  *  返回 { session: { token, username?, uid? } } 或 undefined（还没登录）。
- *  只认 app.agnes-ai.com 这个源：别的页面上的同名 key 不算。 */
-export async function harvestAgnesCodeSession(page) {
+ *  优先用网络请求里截到的 Bearer（不依赖存储键名）；没有再看 app.agnes-ai.com
+ *  这个源上的 localStorage / cookie。别的源上的同名 key 不算。 */
+export async function harvestAgnesCodeSession(page, watcher) {
   const href = String(await evaluate(page, "location.href").catch(() => "") ?? "")
-  if (!AGNES_WEB_ORIGIN.test(href)) return undefined
-  const token = await readStoredToken(page)
+  const onApp = AGNES_WEB_ORIGIN.test(href)
+  const token = watcher?.token || (onApp ? await readStoredToken(page) : "")
   if (!token) return undefined
-  const info = parseJson(await evaluate(page, 'localStorage.getItem("userinfo")').catch(() => undefined))
+  const info = onApp
+    ? parseJson(await evaluate(page, 'localStorage.getItem("userinfo")').catch(() => undefined))
+    : {}
   const username = typeof info?.username === "string" && info.username.trim() ? info.username.trim() : undefined
   const uid = info?.uid ?? info?.userId ?? info?.id
   return {
@@ -370,11 +402,20 @@ export async function describePage(page) {
 async function waitForSession({ browser, page, isAborted, deadlineMs }) {
   const deadline = Date.now() + deadlineMs
   let lastHint = ""
+  let watcher = { token: "" }
+  let watchedPage
   for (;;) {
     if (isAborted()) throw new Error("登录已取消")
     if (browser.connection.closed) throw new Error("浏览器被关闭，登录中断")
     if (!page.value || page.value.isClosed()) {
       page.value = await browser.firstPage().catch(() => undefined)
+    }
+    // 换页面时重挂网络监听，已截到的 token 带过去。
+    if (page.value && page.value !== watchedPage) {
+      const next = watchBearerTokens(page.value)
+      next.token = watcher.token
+      watcher = next
+      watchedPage = page.value
     }
     // 地址或存储键变化时打一行日志（宿主记成 plugin: 行），失败时不用另开诊断窗口。
     const hint = page.value ? await describePage(page.value) : "(浏览器没有页面)"
@@ -382,7 +423,7 @@ async function waitForSession({ browser, page, isAborted, deadlineMs }) {
       lastHint = hint
       console.error(`[agnes-code] 等待网页登录：${hint}`)
     }
-    const found = page.value ? await harvestAgnesCodeSession(page.value).catch(() => undefined) : undefined
+    const found = page.value ? await harvestAgnesCodeSession(page.value, watcher).catch(() => undefined) : undefined
     if (found) return found
     if (Date.now() >= deadline) {
       throw timeoutError(`登录超时（${durationLabel(deadlineMs)}内没有检测到 Agnes Code 登录）；最后页面：${hint}`)
