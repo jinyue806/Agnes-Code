@@ -11,11 +11,11 @@
 // Agnes Code 网页版（app.agnes-ai.com，Next.js）登录成功后把会话写进
 // localStorage：token（Bearer 用的 JWT）、userinfo（JSON，含显示名/uid）。
 import { spawn } from "node:child_process"
-import { access, copyFile, cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { access, copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { createHash, randomBytes } from "node:crypto"
 import { createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
-import { join, basename, dirname, resolve } from "node:path"
+import { join, dirname, resolve } from "node:path"
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -477,33 +477,45 @@ async function waitForSession({ browser, page, isAborted, deadlineMs }) {
 // 纯缓存，几十 MB 就够。凭据只进临时 profile，收尾随 profile 一起删。
 const BORROW_SKIP = /^(Cache|Code Cache|GPUCache|GPUCache\..*|ShaderCache|DawnCache|GrShaderCache|GraphiteDawnCache|Service Worker|CacheStorage|Crashpad|BrowserMetrics.*|component_crx_cache|extensions_crx_cache|Sessions|Current Session|Current Tabs|Last Session|Last Tabs)$/i
 const BORROW_CAP_BYTES = 512 * 1024 * 1024
+// 凭据就在这几项里，先拷它们，再按上限拷其余：readdir 顺序不定，不能靠运气让
+// Network 落进上限内。
+const BORROW_PRIORITY = ["Network", "Local Storage", "Session Storage", "Preferences", "Secure Preferences"]
+
+// 逐文件自己拷（不用 fs.cp）：cp 的 recursive/filter 在 Bun 里行为不一致，
+// 且整目录一抛等于全丢；这里锁住的单个文件跳过，其余照拷。
+async function copyTree(from, to, onSkip) {
+  const info = await stat(from).catch(() => undefined)
+  if (!info) return
+  if (!info.isDirectory()) {
+    await copyFile(from, to).catch(() => onSkip())
+    return
+  }
+  await mkdir(to, { recursive: true }).catch(() => {})
+  const entries = await readdir(from, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    if (BORROW_SKIP.test(entry.name)) continue
+    await copyTree(join(from, entry.name), join(to, entry.name), onSkip)
+  }
+}
 
 export async function snapshotBrowserProfile(userDataDir, dest, { exclude = [], maxBytes = BORROW_CAP_BYTES } = {}) {
-  await mkdir(dest, { recursive: true })
-  let bytes = 0
-  let capped = false
-  const statePath = join(userDataDir, "Local State")
-  await copyFile(statePath, join(dest, "Local State")).catch(() => {})
+  await mkdir(join(dest, "Default"), { recursive: true })
+  await copyFile(join(userDataDir, "Local State"), join(dest, "Local State")).catch(() => {})
   const sub = join(userDataDir, "Default")
-  for (const entry of await readdir(sub, { withFileTypes: true })) {
-    if (BORROW_SKIP.test(entry.name) || exclude.includes(entry.name)) continue
-    const from = join(sub, entry.name)
-    const to = join(dest, "Default", entry.name)
-    try {
-      if (entry.isDirectory()) {
-        await cp(from, to, { recursive: true, filter: (src) => !BORROW_SKIP.test(basename(src)) && !exclude.includes(basename(src)) })
-      } else if (entry.isFile()) {
-        await copyFile(from, to)
-      } else {
-        continue
-      }
-      bytes += await dirSize(to)
-    } catch {
-      continue // 正被写的小文件（History 之类）拷不动就算了，凭据不在那里
-    }
-    if (bytes > maxBytes) { capped = true; break }
+  const names = (await readdir(sub, { withFileTypes: true }).catch(() => []))
+    .filter((entry) => !BORROW_SKIP.test(entry.name) && !exclude.includes(entry.name))
+    .map((entry) => entry.name)
+    .filter((name) => BORROW_PRIORITY.includes(name))
+  let skipped = 0
+  const onSkip = () => { skipped++ }
+  let bytes = 0
+  for (const name of names) {
+    const to = join(dest, "Default", name)
+    await copyTree(join(sub, name), to, onSkip)
+    bytes += await dirSize(to)
+    if (bytes > maxBytes) break
   }
-  return { dest, bytes, capped }
+  return { dest, bytes, skipped }
 }
 
 async function dirSize(path) {
@@ -544,26 +556,44 @@ export async function installedBrowserProfiles({ env = process.env, platform = p
 
 /** 借日常浏览器的登录态：有可用的 app.agnes-ai.com 网页会话就返回 { session }，
  *  没有（或读不出来）返回 undefined，由调用方退回去开窗口登录。
+ *  按最近使用顺序逐个试（Edge 与 Chrome 都可能装着），任一借到即返回；
  *  只读：日常 profile 一个字节都不写，拷出来的副本用完即删。 */
 export async function borrowBrowserSession({ deadlineMs = 45_000, profilePath = freshSigninProfile(), open = openBrowser, profiles = () => installedBrowserProfiles(), snapshot = snapshotBrowserProfile, removeProfileImpl = removeProfile } = {}) {
-  const profile = (await profiles())[0]
-  if (!profile) return undefined
+  const candidates = await profiles().catch(() => [])
+  if (!candidates.length) {
+    console.error("[agnes-code] 复用登录态：本机没找到 Edge/Chrome 用户数据目录")
+    return undefined
+  }
+  for (const [index, profile] of candidates.slice(0, 3).entries()) {
+    const dest = index === 0 ? profilePath : `${profilePath}-${index}`
+    const found = await borrowOne({ profile, dest, deadlineMs, open, snapshot, removeProfileImpl })
+    if (found) return { ...found, browserName: profile.name }
+  }
+  return undefined
+}
+
+async function borrowOne({ profile, dest, deadlineMs, open, snapshot, removeProfileImpl }) {
   try {
-    await snapshot(profile.dir, profilePath)
-    const result = await open({ headless: false, startUrl: AGNES_WEB_URL, profilePath })
+    const snap = await snapshot(profile.dir, dest)
+    console.error(`[agnes-code] 复用登录态：已拷贝 ${profile.name} profile（${Math.round(snap.bytes / 1024 / 1024)} MB，跳过 ${snap.skipped ?? 0} 个被占用的文件）`)
+    const result = await open({ headless: true, startUrl: AGNES_WEB_URL, profilePath: dest })
     try {
       const found = await waitForSession({ browser: result.browser, page: { value: result.page }, isAborted: () => false, deadlineMs }).catch((error) => {
         if (!/登录超时/.test(String(error?.message))) throw error
         return undefined
       })
-      return found ? { ...found, browserName: profile.name } : undefined
+      if (!found) console.error(`[agnes-code] 复用登录态：${profile.name} 里没有已登录的 Agnes 网页会话`)
+      return found
     } finally {
       await result.browser.close().catch(() => {})
       await result.release().catch(() => {})
     }
+  } catch (error) {
+    console.error(`[agnes-code] 复用登录态（${profile.name}）失败，试下一个：${error?.message ?? error}`)
+    return undefined
   } finally {
     // 借不到也得关掉：这个窗口是临时副本，不是给用户登录用的一半成品。
-    await removeProfileImpl(profilePath)
+    await removeProfileImpl(dest)
   }
 }
 
