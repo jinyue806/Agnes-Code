@@ -15,9 +15,11 @@
 //   模型目录  GET  https://api-agnes-code.agnes-ai.com/v1/models
 //   积分余额  GET  https://api.agnes-ai.com/api/v2/subscription/credits-balance
 //
-// 本插件复用这份登录态：第一种登录方式在磁盘上解出桌面端会话（同用户同机器的
-// DPAPI 即可解，无需密钥口令，仅 Windows；magpie 的 oauth 方式，没解到时给出
-// 官网链接并轮询，等用户去装/重开桌面端），第二种让用户手动粘贴 accessToken。
+// 本插件复用这份登录态，并提供三种登录方式：①浏览器登录（推荐，可多账号）——
+// 插件开一个全新 profile 的 Edge/Chrome，用户在窗口里登录 app.agnes-ai.com，
+// 插件从 localStorage 收割 token，profile 用完即删；②解出桌面端会话（同用户同
+// 机器的 DPAPI 即可解，无需密钥口令，仅 Windows；magpie 的 oauth 方式，没解到时
+// 给出官网链接并轮询，等用户去装/重开桌面端）；③让用户手动粘贴 accessToken。
 // 积分「每日登录送 600」（免费档）由服务端随当日会话发放、无领取接口，
 // auth.checkin 用发放前后余额差观测：涨了记 claimed，没涨不谎称已签——
 // 记 inactive 并说明未观测到（宿主把 done 渲染成「今日已签到」，是没发生的断言）。
@@ -27,6 +29,7 @@ import { createDecipheriv } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { homedir as osHomedir } from "node:os"
 import { join } from "node:path"
+import * as browserDefault from "./browser.mjs"
 
 const ID = "agnes-code"
 
@@ -38,6 +41,12 @@ const BALANCE_PATH = "/api/v2/subscription/credits-balance"
 
 // 读取桌面端登录态失败时展示的跳转页：Agnes Code 官网页（含桌面端下载）。
 const OFFICIAL_SITE = "https://agnes-ai.com/agnescode"
+// Agnes Code 网页版登录页（app.agnes-ai.com）。不带 client=agnes-code：那个参数
+// 会让网页在登录后跳 agnes://auth/callback 交给桌面端，标签页离开网页源，收割
+// 就拿不到 localStorage；这里只借网页登录拿 token。
+const AGNES_WEB_URL = "https://app.agnes-ai.com/login"
+// 浏览器登录等待用户手动完成的窗口。
+const WEB_SIGNIN_WAIT_MS = 5 * 60 * 1000
 // PowerShell 解 DPAPI 的超时：它卡住时 read() 不返回，5 分钟的截止时间根本检查不到。
 const DPAPI_TIMEOUT_MS = 15000
 // 等待「用户去装/重开桌面端并登录」的窗口与轮询间隔。
@@ -169,13 +178,18 @@ async function dpapiUnprotect(blob, spawnImpl = spawn, { timeoutMs = DPAPI_TIMEO
 }
 
 function isExpiredJwt(token, nowMs = Date.now()) {
-  const payload = token.split(".")[1]
-  if (!payload) return false
+  const claims = jwtClaims(token)
+  return typeof claims.exp === "number" && claims.exp * 1000 < nowMs
+}
+
+// jwtClaims 解 JWT 的 payload；解不出来返回空对象（网页 token 不是 JWT 时不拦登录）。
+function jwtClaims(token) {
+  const payload = String(token ?? "").split(".")[1]
+  if (!payload) return {}
   try {
-    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"))
-    return typeof claims.exp === "number" && claims.exp * 1000 < nowMs
+    return JSON.parse(Buffer.from(payload, "base64url").toString("utf8"))
   } catch {
-    return false
+    return {}
   }
 }
 
@@ -276,6 +290,49 @@ function authResult(cred) {
   }
 }
 
+const shortError = (error) => String(error?.message ?? error).slice(0, 500)
+
+function firstNonEmpty(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim()
+  }
+  return ""
+}
+
+// 网页登录收尾：关窗、放锁、删 profile。成功/失败/取消都走这里。
+async function closeHarvest(harvested, browserModule) {
+  if (harvested) {
+    await harvested.close?.().catch(() => {})
+    await harvested.release?.().catch(() => {})
+  }
+  await browserModule.removeProfile(harvested?.profilePath).catch(() => {})
+}
+
+// webSignInResult 把收割到的网页会话变成 magpie 的登录结果：先用模型目录校验
+// （读目录不计费），再解 JWT 取账号标识。accountId 稳定，宿主才能把多账号
+// 各存一格、失败时切换。
+async function webSignInResult(session, { fetchImpl, nowMs }) {
+  const token = String(session?.token ?? "").trim()
+  if (!token) return { type: "failed", error: "网页里没有读到登录凭据，请重新登录" }
+  if (isExpiredJwt(token, nowMs)) return { type: "failed", error: "Agnes 登录已过期，请重新登录" }
+  const res = await fetchModels(token, fetchImpl)
+  if (res.status === 401 || res.status === 403) {
+    return { type: "failed", error: `Agnes 拒绝了这份网页凭据（HTTP ${res.status}），请重新登录` }
+  }
+  if (!res.ok) return { type: "failed", error: `模型目录校验失败（HTTP ${res.status}）` }
+  const claims = jwtClaims(token)
+  const username = firstNonEmpty(session?.username, claims.username)
+  const uid = session?.uid ?? claims.uid ?? claims.userId ?? claims.sub
+  const accountId = username || (uid === undefined || uid === null ? "" : String(uid))
+  if (!accountId) return { type: "failed", error: "登录成功但读不到账号标识，无法区分多个账号" }
+  return {
+    type: "success",
+    key: token,
+    accountId,
+    metadata: { username: username || undefined, source: "browser", method: "browser" },
+  }
+}
+
 // probeDesktopCredential 解一次桌面端会话，把「没解到」变成返回值而不是异常。
 async function probeDesktopCredential(deps) {
   try {
@@ -306,7 +363,7 @@ function reasonOf(error) {
     : "本机没有读到 Agnes Code 桌面端登录态"
 }
 
-function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFileImpl, dpapiImpl, homedir = osHomedir(), platform = process.platform, sleepImpl, nowMsImpl = () => Date.now() } = {}) {
+function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFileImpl, dpapiImpl, homedir = osHomedir(), platform = process.platform, sleepImpl, nowMsImpl = () => Date.now(), browserModule = browserDefault } = {}) {
   const sleep = sleepImpl ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
 
   async function readBalance(key) {
@@ -336,6 +393,53 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
     auth: {
       provider: ID,
       methods: [
+        {
+          // 网页登录：插件自己开一个全新 profile 的 Edge/Chrome（等价无痕，不碰
+          // 日常浏览器的登录态），用户在窗口里登录，插件从 localStorage 收割
+          // token 并用模型目录校验。每次登录一个 profile、用完即删；accountId 用
+          // 网页里的用户名，宿主据此把多个账号各存一格，429/5xx 时自动切下一个。
+          type: "oauth",
+          label: "浏览器登录（Edge/Chrome，可多账号）",
+          async authorize(_inputs, { signal } = {}) {
+            // 先确认本机有浏览器：没有就当场失败，别先说「已弹出」再报错。
+            await browserModule.browserExecutable()
+            const harvesting = browserModule.startBrowserHarvest({
+              deadlineMs: WEB_SIGNIN_WAIT_MS,
+              startUrl: AGNES_WEB_URL,
+            })
+            harvesting.promise.catch(() => {})
+            // 兜底定时器比收割自身的截止时间晚一点：正常超时由收割给出
+            // 「登录超时」，这里只在收割没按时返回时强制收尾。
+            const cleanup = setTimeout(() => { harvesting.abort().catch(() => {}) }, WEB_SIGNIN_WAIT_MS + 5000)
+            // 别让兜底定时器拖住宿主事件循环（测试里会变成超时后不退出）。
+            cleanup.unref?.()
+            const onAbort = () => { harvesting.abort().catch(() => {}) }
+            if (signal?.aborted) onAbort()
+            else if (typeof signal?.addEventListener === "function") signal.addEventListener("abort", onAbort, { once: true })
+            return {
+              url: "",
+              opened: true, // 浏览器已由本插件弹出，宿主不要再开 url
+              instructions: "已弹出专用浏览器窗口（Edge/Chrome，独立 profile）：请在里面登录 Agnes 账号，登录成功后本流程自动继续。",
+              method: "auto",
+              async callback(_code, { signal: callbackSignal } = {}) {
+                if (callbackSignal?.aborted) onAbort()
+                else if (typeof callbackSignal?.addEventListener === "function") callbackSignal.addEventListener("abort", onAbort, { once: true })
+                let harvested
+                try {
+                  try {
+                    harvested = await harvesting.promise
+                  } catch (error) {
+                    return { type: "failed", error: shortError(error) }
+                  }
+                  return await webSignInResult(harvested.session, { fetchImpl, nowMs: nowMsImpl() })
+                } finally {
+                  clearTimeout(cleanup)
+                  await closeHarvest(harvested, browserModule)
+                }
+              },
+            }
+          },
+        },
         {
           // oauth 方式：magpie 不显示 key 输入框，authorize 必须立刻返回
           // { url, instructions, method, callback }，结果由 callback 交回。
@@ -523,11 +627,14 @@ export const _internal = {
   reasonOf,
   authResult,
   isExpiredJwt,
+  jwtClaims,
   CHAT_GATEWAY_BASE,
   MODELS_URL,
   POINTS_API_BASE,
   BALANCE_PATH,
   OFFICIAL_SITE,
+  AGNES_WEB_URL,
+  WEB_SIGNIN_WAIT_MS,
   DESKTOP_WAIT_MS,
   DPAPI_TIMEOUT_MS,
   BOOTSTRAP,

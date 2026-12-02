@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { createCipheriv, randomBytes } from "node:crypto"
+import { readFileSync } from "node:fs"
 import { join as pjoin } from "node:path"
 import { AgnesPlugin, _internal } from "./index.mjs"
 
@@ -18,7 +19,15 @@ const {
   CHAT_GATEWAY_BASE,
   MODELS_URL,
   ID,
+  AGNES_WEB_URL,
+  WEB_SIGNIN_WAIT_MS,
 } = _internal
+
+// 登录方式按 label 取，避免测试绑死 methods 里的下标（新增方式不该改动旧测试）。
+const methodByLabel = (plugin, re) => plugin.auth.methods.find((m) => re.test(m.label))
+const browserMethod = (plugin) => methodByLabel(plugin, /浏览器登录/)
+const desktopMethod = (plugin) => methodByLabel(plugin, /桌面端/)
+const pasteMethod = (plugin) => methodByLabel(plugin, /粘贴/)
 
 const MODEL_ENTRY = {
   id: "agnes-3.0-flash",
@@ -170,7 +179,7 @@ test("readDesktopCredential refuses non-Windows with a clear pointer before touc
 
 test("paste login method stores the access token and optional username", async () => {
   const plugin = createPlugin()
-  const method = plugin.auth.methods[1]
+  const method = pasteMethod(plugin)
   assert.match(method.label, /粘贴/)
   const out = await method.authorize({ accessToken: "jwt.paste", username: "u9" })
   assert.deepEqual(out, {
@@ -204,8 +213,8 @@ function winFiles(key, session) {
 test("desktop login method is oauth, so magpie shows no key input box", async () => {
   const plugin = await AgnesPlugin()
   // type:"api" 在 magpie 里就是一个 key 输入框 —— 本方法自己解磁盘，不该要用户输入。
-  assert.equal(plugin.auth.methods[0].type, "oauth")
-  assert.equal(plugin.auth.methods[0].prompts, undefined)
+  assert.equal(desktopMethod(plugin).type, "oauth")
+  assert.equal(desktopMethod(plugin).prompts, undefined)
 })
 
 test("desktop login method decrypts the session and finishes right away", async () => {
@@ -216,7 +225,7 @@ test("desktop login method decrypts the session and finishes right away", async 
     dpapiImpl: async (blob) => blob,
     readFileImpl: fixtureFs(winFiles(key, { accessToken: "jwt.desk", userInfo: { username: "tester", id: "uuid-1" } })),
   })
-  const out = await plugin.auth.methods[0].authorize()
+  const out = await desktopMethod(plugin).authorize()
   assert.equal(out.url, "")
   assert.match(out.instructions, /已读取本机 Agnes Code 登录态（tester）/)
   const result = await out.callback()
@@ -242,7 +251,7 @@ test("desktop login method points at the official site and waits when the sessio
     },
     nowMsImpl: () => clock,
   })
-  const out = await plugin.auth.methods[0].authorize()
+  const out = await desktopMethod(plugin).authorize()
   assert.equal(out.url, OFFICIAL_SITE)
   assert.equal(out.method, "auto")
   assert.match(out.instructions, /没有读到 Agnes Code 桌面端登录态/)
@@ -272,7 +281,7 @@ test("desktop login method completes on its own once the desktop logs in", async
       return base(path)
     },
   })
-  const out = await plugin.auth.methods[0].authorize()
+  const out = await desktopMethod(plugin).authorize()
   assert.equal(out.url, OFFICIAL_SITE)
   assert.equal((await out.callback()).key, "jwt.late")
   assert.equal(sessionReads, 3)
@@ -282,7 +291,7 @@ test("desktop login method refuses to poll on non-Windows", async () => {
   const plugin = createPlugin({ platform: "linux", homedir: "/home/t", readFileImpl: fixtureFs({}) })
   // 宿主 host.js 不看 oauth authorize 结果里的 type，只看抛出的 message / callback；
   // 抛错在任何宿主版本上都把原因原样交给用户。
-  await assert.rejects(() => plugin.auth.methods[0].authorize({}, {}), /粘贴 accessToken/)
+  await assert.rejects(() => desktopMethod(plugin).authorize({}, {}), /粘贴 accessToken/)
 })
 
 test("readDesktopCredential keeps a read error instead of calling the machine empty", async () => {
@@ -307,7 +316,7 @@ test("desktop login method explains an expired or unreadable session", async () 
     dpapiImpl: async (blob) => blob,
     readFileImpl: fixtureFs(winFiles(key, { accessToken: expired, userInfo: { username: "tester" } })),
   })
-  const out = await plugin.auth.methods[0].authorize({}, {})
+  const out = await desktopMethod(plugin).authorize({}, {})
   assert.equal(out.url, OFFICIAL_SITE)
   assert.match(out.instructions, /登录已过期/)
   assert.doesNotMatch(out.instructions, /本机没有读到/)
@@ -331,7 +340,7 @@ test("desktop login method reports the last reason when it times out", async () 
     },
     nowMsImpl: () => clock,
   })
-  const out = await plugin.auth.methods[0].authorize({}, {})
+  const out = await desktopMethod(plugin).authorize({}, {})
   const failed = await out.callback(undefined, {})
   assert.equal(failed.type, "failed")
   assert.match(failed.error, /登录已过期/)
@@ -353,7 +362,7 @@ test("desktop login method stops polling when the sign-in is cancelled", async (
     },
     nowMsImpl: () => clock,
   })
-  const out = await plugin.auth.methods[0].authorize({}, { signal: controller.signal })
+  const out = await desktopMethod(plugin).authorize({}, { signal: controller.signal })
   const failed = await out.callback(undefined, { signal: controller.signal })
   assert.equal(failed.type, "failed")
   assert.match(failed.error, /取消/)
@@ -382,7 +391,7 @@ test("the desktop master key is decrypted once per sign-in, not once per poll", 
     nowMsImpl: () => clock,
     readFileImpl: fixtureFs(winFiles(key, { accessToken: expired, userInfo: { username: "late" } })),
   })
-  const out = await plugin.auth.methods[0].authorize({}, {})
+  const out = await desktopMethod(plugin).authorize({}, {})
   assert.equal((await out.callback(undefined, {})).type, "failed")
   assert.ok(slept.length > 1, "应该轮询了不止一次")
   assert.equal(dpapiCalls, 1) // 轮询再多次，主密钥也只解一次
@@ -522,5 +531,164 @@ test("module export is a plugin factory", async () => {
   const plugin = await AgnesPlugin()
   assert.equal(typeof plugin.config, "function")
   assert.equal(typeof plugin.auth.checkin, "function")
-  assert.equal(plugin.auth.methods.length, 2)
+  assert.equal(plugin.auth.methods.length, 3)
+})
+
+// ---------------------------------------------------------------- 浏览器登录
+
+const b64 = (value) => Buffer.from(JSON.stringify(value)).toString("base64url")
+const jwt = (claims) => `${b64({ alg: "HS256", typ: "JWT" })}.${b64(claims)}.sig`
+
+function fakeBrowserModule({ token, username, uid, reject, profilePath = "/tmp/profile-1" } = {}) {
+  const calls = { startUrl: undefined, deadlineMs: undefined, aborted: 0, close: 0, release: 0 }
+  const cleaned = []
+  const close = async () => { calls.close++ }
+  const release = async () => { calls.release++ }
+  return {
+    calls,
+    cleaned,
+    browserExecutable: async () => "/fake/edge",
+    startBrowserHarvest: ({ deadlineMs, startUrl }) => {
+      calls.startUrl = startUrl
+      calls.deadlineMs = deadlineMs
+      return {
+        abort: async () => { calls.aborted++ },
+        promise: reject
+          ? Promise.reject(reject)
+          : Promise.resolve({ session: { token, username, uid }, profilePath, release, close }),
+      }
+    },
+    removeProfile: async (path) => { cleaned.push(path) },
+  }
+}
+
+test("browser login is listed first and hands the host no url to open", async () => {
+  const browserModule = fakeBrowserModule({ token: jwt({ exp: 0 }) })
+  const plugin = createPlugin({ browserModule })
+  const method = browserMethod(plugin)
+  assert.ok(method, "缺少浏览器登录方式")
+  assert.equal(plugin.auth.methods[0], method)
+  assert.equal(method.type, "oauth")
+  assert.equal(method.prompts, undefined)
+  const out = await method.authorize({}, {})
+  assert.equal(out.url, "")
+  assert.equal(out.opened, true)
+  assert.equal(out.method, "auto")
+  assert.match(out.instructions, /专用浏览器窗口/)
+  assert.equal(browserModule.calls.startUrl, AGNES_WEB_URL)
+  assert.equal(browserModule.calls.deadlineMs, WEB_SIGNIN_WAIT_MS)
+  await out.callback()
+})
+
+test("browser login harvests the web session, validates it and cleans the profile", async () => {
+  const token = jwt({ username: "alice", uid: "u1", exp: Math.floor(Date.now() / 1000) + 3600 })
+  const browserModule = fakeBrowserModule({ token, username: "alice", uid: "u1" })
+  const seen = []
+  const plugin = createPlugin({
+    browserModule,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, auth: init?.headers?.authorization })
+      return jsonRes({ data: [] })
+    },
+  })
+  const out = await browserMethod(plugin).authorize({}, {})
+  const result = await out.callback()
+  assert.equal(result.type, "success")
+  assert.equal(result.key, token)
+  assert.equal(result.accountId, "alice")
+  assert.equal(result.metadata.source, "browser")
+  assert.equal(result.metadata.method, "browser")
+  assert.deepEqual(seen.map((s) => s.auth), [`Bearer ${token}`])
+  assert.deepEqual(browserModule.cleaned, ["/tmp/profile-1"])
+  assert.equal(browserModule.calls.close, 1)
+  assert.equal(browserModule.calls.release, 1)
+})
+
+test("browser login fails when the web credential is refused and still removes the profile", async () => {
+  const token = jwt({ uid: "u1", exp: Math.floor(Date.now() / 1000) + 3600 })
+  const browserModule = fakeBrowserModule({ token })
+  const plugin = createPlugin({ browserModule, fetchImpl: async () => jsonRes({}, 401) })
+  const out = await browserMethod(plugin).authorize({}, {})
+  const result = await out.callback()
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /拒绝了这份网页凭据（HTTP 401）/)
+  assert.deepEqual(browserModule.cleaned, ["/tmp/profile-1"])
+})
+
+test("browser login reports an expired token without calling the gateway", async () => {
+  const token = jwt({ username: "alice", exp: Math.floor(Date.now() / 1000) - 10 })
+  const browserModule = fakeBrowserModule({ token, username: "alice" })
+  let fetched = 0
+  const plugin = createPlugin({ browserModule, fetchImpl: async () => { fetched++; return jsonRes({ data: [] }) } })
+  const out = await browserMethod(plugin).authorize({}, {})
+  const result = await out.callback()
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /登录已过期/)
+  assert.equal(fetched, 0)
+})
+
+test("browser login surfaces a timeout as a failure", async () => {
+  const browserModule = fakeBrowserModule({ reject: new Error("登录超时（5 分钟内没有检测到 Agnes Code 登录）") })
+  const plugin = createPlugin({ browserModule })
+  const out = await browserMethod(plugin).authorize({}, {})
+  const result = await out.callback()
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /登录超时/)
+})
+
+test("browser login aborts the harvest when the host cancels", async () => {
+  const controller = new AbortController()
+  const browserModule = fakeBrowserModule({ reject: new Error("登录已取消") })
+  const plugin = createPlugin({ browserModule })
+  const out = await browserMethod(plugin).authorize({}, { signal: controller.signal })
+  controller.abort()
+  assert.equal(browserModule.calls.aborted, 1)
+  const result = await out.callback()
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /登录已取消/)
+})
+
+test("browser login fails fast when no browser is installed", async () => {
+  const browserModule = {
+    browserExecutable: async () => { throw new Error("找不到 Edge/Chrome；请安装其中一个，或用 AGNES_CODE_BROWSER 指到可执行文件") },
+    startBrowserHarvest: () => { throw new Error("不该开浏览器") },
+    removeProfile: async () => {},
+  }
+  const plugin = createPlugin({ browserModule })
+  await assert.rejects(() => browserMethod(plugin).authorize({}, {}), /找不到 Edge\/Chrome/)
+})
+
+test("signing the same account in twice yields the same accountId", async () => {
+  const token = jwt({ username: "alice", exp: Math.floor(Date.now() / 1000) + 3600 })
+  const plugin = createPlugin({
+    browserModule: fakeBrowserModule({ token, username: "alice" }),
+    fetchImpl: async () => jsonRes({ data: [] }),
+  })
+  const first = await (await browserMethod(plugin).authorize({}, {})).callback()
+  const second = await (await browserMethod(plugin).authorize({}, {})).callback()
+  assert.equal(first.accountId, "alice")
+  assert.equal(second.accountId, first.accountId)
+})
+
+test("harvestAgnesCodeSession only trusts the app origin", async () => {
+  const { harvestAgnesCodeSession } = await import("./browser.mjs")
+  const page = (href, store) => ({
+    send: async (_method, { expression }) => {
+      if (String(expression).includes("location.href")) return { result: { value: href } }
+      const key = String(expression).match(/localStorage\.getItem\("([^"]+)"\)/)?.[1]
+      return { result: { value: key ? store[key] : undefined } }
+    },
+  })
+  assert.equal(await harvestAgnesCodeSession(page("https://evil.example/login", { token: "t" })), undefined)
+  const found = await harvestAgnesCodeSession(page("https://app.agnes-ai.com/login", {
+    token: "jwt.web",
+    userinfo: JSON.stringify({ username: "alice", uid: 42 }),
+  }))
+  assert.deepEqual(found.session, { token: "jwt.web", username: "alice", uid: "42" })
+})
+
+test("published files include every module index.mjs imports", () => {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
+  // magpie 按 files 白名单装包：漏了 browser.mjs，运行时 import 会直接失败。
+  assert.deepEqual(pkg.files.filter((f) => f.endsWith(".mjs")).sort(), ["browser.mjs", "index.mjs"])
 })
