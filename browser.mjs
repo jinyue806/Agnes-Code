@@ -327,16 +327,12 @@ const isAgnesCookie = (domain) => {
   return d === "app.agnes-ai.com" || d === "agnes-ai.com" || d.endsWith(".agnes-ai.com")
 }
 
-// 网页版写会话的位置随登录方式不同：密码/邮箱登录写 localStorage.token；
-// Google/Apple 登录先写 localStorage.credential（整个凭据 JSON，含 access_token），
-// 再跳首页补写 token 与 cookie。三处都认，登录方式就不影响收割。
+// 网页登录成功后由持久化包装器写入 Agnes 会话：localStorage 的 token 键与 cookie
+// token 各一份（换发 Google/Apple 凭据之后才写）。注意 localStorage 的 credential
+// 键存的是**登录方的**凭据（Google 的 access_token），不是 Agnes 会话，不能当凭据用。
 async function readStoredToken(page) {
   const direct = String(await evaluate(page, 'localStorage.getItem("token")').catch(() => "") ?? "").trim()
   if (direct) return direct
-  const credential = parseJson(await evaluate(page, 'localStorage.getItem("credential")').catch(() => undefined))
-  const fromCredential = [credential?.access_token, credential?.accessToken, credential?.token]
-    .find((value) => isText(value) && value.trim())
-  if (fromCredential) return String(fromCredential).trim()
   const { cookies = [] } = await page.connection.send("Storage.getCookies").catch(() => ({}))
   const cookie = cookies.find((c) => c?.name === "token" && isAgnesCookie(c?.domain) && isText(c?.value))
   return cookie ? String(cookie.value).trim() : ""
@@ -373,16 +369,22 @@ export async function describePage(page) {
 // page 用 { value } 持有，窗口换页时在里面更新。
 async function waitForSession({ browser, page, isAborted, deadlineMs }) {
   const deadline = Date.now() + deadlineMs
+  let lastHint = ""
   for (;;) {
     if (isAborted()) throw new Error("登录已取消")
     if (browser.connection.closed) throw new Error("浏览器被关闭，登录中断")
     if (!page.value || page.value.isClosed()) {
       page.value = await browser.firstPage().catch(() => undefined)
     }
+    // 地址或存储键变化时打一行日志（宿主记成 plugin: 行），失败时不用另开诊断窗口。
+    const hint = page.value ? await describePage(page.value) : "(浏览器没有页面)"
+    if (hint !== lastHint) {
+      lastHint = hint
+      console.error(`[agnes-code] 等待网页登录：${hint}`)
+    }
     const found = page.value ? await harvestAgnesCodeSession(page.value).catch(() => undefined) : undefined
     if (found) return found
     if (Date.now() >= deadline) {
-      const hint = page.value ? await describePage(page.value) : "(浏览器没有页面)"
       throw timeoutError(`登录超时（${durationLabel(deadlineMs)}内没有检测到 Agnes Code 登录）；最后页面：${hint}`)
     }
     await sleep(1500)

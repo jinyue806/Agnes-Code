@@ -693,7 +693,7 @@ test("published files include every module index.mjs imports", () => {
   assert.deepEqual(pkg.files.filter((f) => f.endsWith(".mjs")).sort(), ["browser.mjs", "index.mjs"])
 })
 
-test("harvest falls back to the Google credential blob when token is not written yet", async () => {
+test("harvest ignores the Google credential blob (it is not an Agnes session)", async () => {
   const { harvestAgnesCodeSession } = await import("./browser.mjs")
   const page = (store) => ({
     send: async (_method, { expression }) => {
@@ -701,12 +701,13 @@ test("harvest falls back to the Google credential blob when token is not written
       const key = String(expression).match(/localStorage\.getItem\("([^"]+)"\)/)?.[1]
       return { result: { value: key ? store[key] : undefined } }
     },
+    connection: { send: async () => ({ cookies: [] }) },
   })
   const found = await harvestAgnesCodeSession(page({
-    credential: JSON.stringify({ access_token: "jwt.google" }),
+    credential: JSON.stringify({ access_token: "google-token" }),
     userinfo: JSON.stringify({ username: "bob" }),
   }))
-  assert.deepEqual(found.session, { token: "jwt.google", username: "bob" })
+  assert.equal(found, undefined)
 })
 
 test("harvest falls back to the token cookie when nothing is in localStorage", async () => {
