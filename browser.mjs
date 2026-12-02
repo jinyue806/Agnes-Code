@@ -215,6 +215,17 @@ export class Browser {
     throw new Error("浏览器没有打开页面")
   }
 
+  // 新开一个页面：借来的 profile 会让 Edge 先开自己的新标签页（ntp.msn.cn），
+  // 在那种页面上 Page.navigate 会被它的脚本中止（net::ERR_ABORTED），必须另开。
+  async newPage(url = "about:blank") {
+    const { targetId } = await this.connection.send("Target.createTarget", { url })
+    const { sessionId } = await this.connection.send("Target.attachToTarget", { targetId, flatten: true })
+    const page = new Page(this.connection, sessionId, targetId)
+    this.pages.add(page)
+    page.send("Page.enable").catch(() => {})
+    return page
+  }
+
   // 关进程 = 收掉 profile 会话：Cookie 留在磁盘上，也不会留下无主浏览器。
   async close() {
     for (const page of this.pages) page.closed = true
@@ -572,18 +583,54 @@ export async function borrowBrowserSession({ deadlineMs = 45_000, profilePath = 
   return undefined
 }
 
+// 借来的 profile 里 localStorage 有 token，但页面 JS 一加载、发现 cookie 没带上，
+// 会立刻把未登录状态的数据清掉（Edge 运行中 Cookies 库读不到，拷不进来）。
+// 所以趁文档创建、页面脚本之前把值抄到 window 上，再导航——晚一步就没了。
+const BORROW_STORAGE_PROBE = "window.__agnesHarvest={token:localStorage.getItem('token'),userinfo:localStorage.getItem('userinfo')};"
+
+async function harvestBorrowedStorage(page, deadlineMs) {
+  await page.send("Page.enable").catch(() => {})
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: BORROW_STORAGE_PROBE }).catch(() => {})
+  await page.send("Page.navigate", { url: AGNES_WEB_URL }).catch(() => {})
+  const deadline = Date.now() + deadlineMs
+  while (Date.now() < deadline) {
+    const raw = await evaluate(page, "JSON.stringify(window.__agnesHarvest||null)").catch(() => null)
+    const seen = raw && raw !== "null" ? parseJson(raw) : {}
+    const token = String(seen.token ?? "").trim()
+    if (token) {
+      const info = parseJson(seen.userinfo)
+      const username = typeof info?.username === "string" && info.username.trim() ? info.username.trim() : undefined
+      const uid = info?.uid ?? info?.userId ?? info?.id
+      return {
+        session: {
+          token,
+          ...(username ? { username } : {}),
+          ...(uid !== undefined && uid !== null ? { uid: String(uid) } : {}),
+        },
+      }
+    }
+    await sleep(250)
+  }
+  return undefined
+}
+
 async function borrowOne({ profile, dest, deadlineMs, open, snapshot, removeProfileImpl }) {
   try {
     const snap = await snapshot(profile.dir, dest)
     console.error(`[agnes-code] 复用登录态：已拷贝 ${profile.name} profile（${Math.round(snap.bytes / 1024 / 1024)} MB，跳过 ${snap.skipped ?? 0} 个被占用的文件）`)
-    const result = await open({ headless: true, startUrl: AGNES_WEB_URL, profilePath: dest })
+    const result = await open({ headless: true, startUrl: "about:blank", profilePath: dest })
     try {
-      const found = await waitForSession({ browser: result.browser, page: { value: result.page }, isAborted: () => false, deadlineMs }).catch((error) => {
+      const page = await result.browser.newPage()
+      const found = await harvestBorrowedStorage(page, Math.min(8000, deadlineMs))
+      if (found) return { ...found, browserName: profile.name }
+      // localStorage 没抄到（可能是真的没登录，也可能是旧数据已被清）：再按常规
+      // 收割等一会儿，cookie 能拷到时仍可命中。
+      const late = await waitForSession({ browser: result.browser, page: { value: page }, isAborted: () => false, deadlineMs }).catch((error) => {
         if (!/登录超时/.test(String(error?.message))) throw error
         return undefined
       })
-      if (!found) console.error(`[agnes-code] 复用登录态：${profile.name} 里没有已登录的 Agnes 网页会话`)
-      return found
+      if (!late) console.error(`[agnes-code] 复用登录态：${profile.name} 里没有已登录的 Agnes 网页会话`)
+      return late
     } finally {
       await result.browser.close().catch(() => {})
       await result.release().catch(() => {})
