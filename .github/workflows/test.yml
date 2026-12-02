@@ -9,7 +9,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: npm test
+      - name: gate
+        run: |
+          node scripts/gate.mjs complexity --base "${{ github.event.pull_request.base.sha || 'HEAD' }}"
+          node scripts/gate.mjs coverage
+      - name: gate size
+        if: github.event_name == 'pull_request'
+        run: node scripts/gate.mjs size --base "${{ github.event.pull_request.base.sha }}"
