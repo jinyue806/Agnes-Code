@@ -692,3 +692,37 @@ test("published files include every module index.mjs imports", () => {
   // magpie 按 files 白名单装包：漏了 browser.mjs，运行时 import 会直接失败。
   assert.deepEqual(pkg.files.filter((f) => f.endsWith(".mjs")).sort(), ["browser.mjs", "index.mjs"])
 })
+
+test("harvest falls back to the Google credential blob when token is not written yet", async () => {
+  const { harvestAgnesCodeSession } = await import("./browser.mjs")
+  const page = (store) => ({
+    send: async (_method, { expression }) => {
+      if (String(expression).includes("location.href")) return { result: { value: "https://app.agnes-ai.com/" } }
+      const key = String(expression).match(/localStorage\.getItem\("([^"]+)"\)/)?.[1]
+      return { result: { value: key ? store[key] : undefined } }
+    },
+  })
+  const found = await harvestAgnesCodeSession(page({
+    credential: JSON.stringify({ access_token: "jwt.google" }),
+    userinfo: JSON.stringify({ username: "bob" }),
+  }))
+  assert.deepEqual(found.session, { token: "jwt.google", username: "bob" })
+})
+
+test("harvest falls back to the token cookie when nothing is in localStorage", async () => {
+  const { harvestAgnesCodeSession } = await import("./browser.mjs")
+  const page = {
+    send: async (method, params) => {
+      if (method === "Storage.getCookies") {
+        return { cookies: [{ name: "token", value: "jwt.cookie", domain: ".agnes-ai.com" }] }
+      }
+      if (String(params?.expression ?? "").includes("location.href")) return { result: { value: "https://app.agnes-ai.com/chat" } }
+      return { result: { value: undefined } }
+    },
+    connection: { send: async (method) => (method === "Storage.getCookies"
+      ? { cookies: [{ name: "token", value: "jwt.cookie", domain: ".agnes-ai.com" }] }
+      : {}) },
+  }
+  const found = await harvestAgnesCodeSession(page)
+  assert.equal(found.session.token, "jwt.cookie")
+})

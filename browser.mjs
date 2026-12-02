@@ -313,19 +313,44 @@ async function evaluate(page, expression) {
 
 const AGNES_WEB_ORIGIN = /^https:\/\/app\.agnes-ai\.com\//i
 
-/** 读 Agnes Code 网页会话（localStorage 的 token + userinfo）。
+const isText = (value) => typeof value === "string" && value.length > 0
+const parseJson = (raw) => {
+  if (!isText(raw)) return {}
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return {}
+  }
+}
+const isAgnesCookie = (domain) => {
+  const d = String(domain ?? "").replace(/^\./, "").toLowerCase()
+  return d === "app.agnes-ai.com" || d === "agnes-ai.com" || d.endsWith(".agnes-ai.com")
+}
+
+// 网页版写会话的位置随登录方式不同：密码/邮箱登录写 localStorage.token；
+// Google/Apple 登录先写 localStorage.credential（整个凭据 JSON，含 access_token），
+// 再跳首页补写 token 与 cookie。三处都认，登录方式就不影响收割。
+async function readStoredToken(page) {
+  const direct = String(await evaluate(page, 'localStorage.getItem("token")').catch(() => "") ?? "").trim()
+  if (direct) return direct
+  const credential = parseJson(await evaluate(page, 'localStorage.getItem("credential")').catch(() => undefined))
+  const fromCredential = [credential?.access_token, credential?.accessToken, credential?.token]
+    .find((value) => isText(value) && value.trim())
+  if (fromCredential) return String(fromCredential).trim()
+  const { cookies = [] } = await page.connection.send("Storage.getCookies").catch(() => ({}))
+  const cookie = cookies.find((c) => c?.name === "token" && isAgnesCookie(c?.domain) && isText(c?.value))
+  return cookie ? String(cookie.value).trim() : ""
+}
+
+/** 读 Agnes Code 网页会话（token + userinfo）。
  *  返回 { session: { token, username?, uid? } } 或 undefined（还没登录）。
  *  只认 app.agnes-ai.com 这个源：别的页面上的同名 key 不算。 */
 export async function harvestAgnesCodeSession(page) {
   const href = String(await evaluate(page, "location.href").catch(() => "") ?? "")
   if (!AGNES_WEB_ORIGIN.test(href)) return undefined
-  const token = String(await evaluate(page, 'localStorage.getItem("token")') ?? "").trim()
+  const token = await readStoredToken(page)
   if (!token) return undefined
-  const rawInfo = await evaluate(page, 'localStorage.getItem("userinfo")').catch(() => undefined)
-  let info = {}
-  try {
-    info = typeof rawInfo === "string" ? JSON.parse(rawInfo) : {}
-  } catch {}
+  const info = parseJson(await evaluate(page, 'localStorage.getItem("userinfo")').catch(() => undefined))
   const username = typeof info?.username === "string" && info.username.trim() ? info.username.trim() : undefined
   const uid = info?.uid ?? info?.userId ?? info?.id
   return {
@@ -335,6 +360,13 @@ export async function harvestAgnesCodeSession(page) {
       ...(uid !== undefined && uid !== null ? { uid: String(uid) } : {}),
     },
   }
+}
+
+// 登录超时时的现场：当前地址与存储键名（不含值），下一轮排查不用再猜。
+export async function describePage(page) {
+  const href = String(await evaluate(page, "location.href").catch(() => "") ?? "")
+  const keys = String(await evaluate(page, "Object.keys(localStorage).join(',')").catch(() => "") ?? "")
+  return `${href || "(地址读不到)"}｜localStorage: ${keys || "(空)"}`
 }
 
 // 轮询直到收割到会话：abort 抛「登录已取消」，窗口被关报中断，到点报超时。
@@ -349,7 +381,10 @@ async function waitForSession({ browser, page, isAborted, deadlineMs }) {
     }
     const found = page.value ? await harvestAgnesCodeSession(page.value).catch(() => undefined) : undefined
     if (found) return found
-    if (Date.now() >= deadline) throw timeoutError(`登录超时（${durationLabel(deadlineMs)}内没有检测到 Agnes Code 登录）`)
+    if (Date.now() >= deadline) {
+      const hint = page.value ? await describePage(page.value) : "(浏览器没有页面)"
+      throw timeoutError(`登录超时（${durationLabel(deadlineMs)}内没有检测到 Agnes Code 登录）；最后页面：${hint}`)
+    }
     await sleep(1500)
   }
 }
