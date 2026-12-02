@@ -365,8 +365,7 @@ async function webSignInResult(session, { fetchImpl, nowMs, source = "browser" }
   const claims = jwtClaims(token)
   const username = firstNonEmpty(session?.username, claims.username)
   const uid = session?.uid ?? claims.uid ?? claims.userId ?? claims.sub
-  const accountId = username || (uid === undefined || uid === null ? "" : String(uid))
-  if (!accountId) return { type: "failed", error: "登录成功但读不到账号标识，无法区分多个账号" }
+  const accountId = username || (uid === undefined || uid === null ? "" : String(uid)) || `web-${token.slice(0, 8)}`
   return {
     type: "success",
     key: token,
@@ -446,7 +445,15 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
             await browserModule.browserExecutable()
             const borrowed = await browserModule.borrowBrowserSession({ deadlineMs: BORROW_READ_WAIT_MS }).catch(() => undefined)
             if (borrowed) {
-              return webSignInResult(borrowed.session, { fetchImpl, nowMs: nowMsImpl(), source: "borrowed" })
+              // authorize 只交回宿主要的契约对象，结果一律由 callback 交回：同步返回
+              // {type:"success"} 时宿主拿不到 callback，会报 "sign-in gave nothing
+              // to finish it with"（2026-12-03 宿主实测）。
+              return {
+                url: "",
+                instructions: `已从日常浏览器读到 Agnes 账号（${borrowed.session.username ?? "当前账号"}），正在校验…`,
+                method: "auto",
+                callback: () => webSignInResult(borrowed.session, { fetchImpl, nowMs: nowMsImpl(), source: "borrowed" }),
+              }
             }
             return signInByWindow(browserModule, {
               ...(signal ? { signal } : {}),
