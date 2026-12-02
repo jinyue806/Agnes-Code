@@ -47,6 +47,8 @@ const OFFICIAL_SITE = "https://agnes-ai.com/agnescode"
 const AGNES_WEB_URL = "https://app.agnes-ai.com/login"
 // 浏览器登录等待用户手动完成的窗口。
 const WEB_SIGNIN_WAIT_MS = 5 * 60 * 1000
+// 借用日常浏览器登录态时，等拷贝出的 profile 打开网页并读到会话的上限（含拷贝）。
+const BORROW_READ_WAIT_MS = 45 * 1000
 // PowerShell 解 DPAPI 的超时：它卡住时 read() 不返回，5 分钟的截止时间根本检查不到。
 const DPAPI_TIMEOUT_MS = 15000
 // 等待「用户去装/重开桌面端并登录」的窗口与轮询间隔。
@@ -308,10 +310,50 @@ async function closeHarvest(harvested, browserModule) {
   await browserModule.removeProfile(harvested?.profilePath).catch(() => {})
 }
 
+// 浏览器窗口登录的 authorize 主体：弹出窗口 → 等用户在窗口里登录 → 收割会话。
+// 复用登录态那条路读不到日常浏览器的会话时也走这里（只是换一句提示）。
+function signInByWindow(browserModule, { signal, fetchImpl, nowMsImpl, instructions = "已弹出专用浏览器窗口（Edge/Chrome，独立 profile，未登录状态）：请在这个新窗口里登录 Agnes 账号——不要用你日常的浏览器窗口，那边登录不会被这里看到。登录成功后本流程自动继续。" }) {
+  const harvesting = browserModule.startBrowserHarvest({
+    deadlineMs: WEB_SIGNIN_WAIT_MS,
+    startUrl: AGNES_WEB_URL,
+  })
+  harvesting.promise.catch(() => {})
+  // 兜底定时器比收割自身的截止时间晚一点：正常超时由收割给出
+  // 「登录超时」，这里只在收割没按时返回时强制收尾。
+  const cleanup = setTimeout(() => { harvesting.abort().catch(() => {}) }, WEB_SIGNIN_WAIT_MS + 5000)
+  // 别让兜底定时器拖住宿主事件循环（测试里会变成超时后不退出）。
+  cleanup.unref?.()
+  const onAbort = () => { harvesting.abort().catch(() => {}) }
+  if (signal?.aborted) onAbort()
+  else if (typeof signal?.addEventListener === "function") signal.addEventListener("abort", onAbort, { once: true })
+  return {
+    url: "",
+    opened: true, // 浏览器已由本插件弹出，宿主不要再开 url
+    instructions,
+    method: "auto",
+    async callback(_code, { signal: callbackSignal } = {}) {
+      if (callbackSignal?.aborted) onAbort()
+      else if (typeof callbackSignal?.addEventListener === "function") callbackSignal.addEventListener("abort", onAbort, { once: true })
+      let harvested
+      try {
+        try {
+          harvested = await harvesting.promise
+        } catch (error) {
+          return { type: "failed", error: shortError(error) }
+        }
+        return await webSignInResult(harvested.session, { fetchImpl, nowMs: nowMsImpl() })
+      } finally {
+        clearTimeout(cleanup)
+        await closeHarvest(harvested, browserModule)
+      }
+    },
+  }
+}
+
 // webSignInResult 把收割到的网页会话变成 magpie 的登录结果：先用模型目录校验
 // （读目录不计费），再解 JWT 取账号标识。accountId 稳定，宿主才能把多账号
 // 各存一格、失败时切换。
-async function webSignInResult(session, { fetchImpl, nowMs }) {
+async function webSignInResult(session, { fetchImpl, nowMs, source = "browser" }) {
   const token = String(session?.token ?? "").trim()
   if (!token) return { type: "failed", error: "网页里没有读到登录凭据，请重新登录" }
   if (isExpiredJwt(token, nowMs)) return { type: "failed", error: "Agnes 登录已过期，请重新登录" }
@@ -329,7 +371,7 @@ async function webSignInResult(session, { fetchImpl, nowMs }) {
     type: "success",
     key: token,
     accountId,
-    metadata: { username: username || undefined, source: "browser", method: "browser" },
+    metadata: { username: username || undefined, source, method: "browser" },
   }
 }
 
@@ -394,7 +436,28 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
       provider: ID,
       methods: [
         {
-          // 网页登录：插件自己开一个全新 profile 的 Edge/Chrome（等价无痕，不碰
+          // 复用日常浏览器的登录态：把日常 Edge/Chrome 的 profile 里除缓存外的部分
+          // 拷进临时 profile，用拷贝出来的会话读网页 Cookie/localStorage；拷到已登录
+          // 会话就直接校验入库，用户不用在窗口里做任何事。读不到已登录会话时退回
+          // 「浏览器登录」，在这个窗口里登录一次（仍是全新 profile，替代方案见下一条）。
+          type: "oauth",
+          label: "复用浏览器登录态（自动读取 Edge/Chrome 已登录的 Agnes 账号）",
+          async authorize(_inputs, { signal } = {}) {
+            await browserModule.browserExecutable()
+            const borrowed = await browserModule.borrowBrowserSession({ deadlineMs: BORROW_READ_WAIT_MS }).catch(() => undefined)
+            if (borrowed) {
+              return webSignInResult(borrowed.session, { fetchImpl, nowMs: nowMsImpl(), source: "borrowed" })
+            }
+            return signInByWindow(browserModule, {
+              ...(signal ? { signal } : {}),
+              fetchImpl,
+              nowMsImpl,
+              instructions: "日常浏览器里没有找到已登录的 Agnes 网页账号：请在刚弹出的窗口里登录一次（独立 profile，不碰你日常浏览器的登录态），登录成功后自动继续。",
+            })
+          },
+        },
+        {
+          // 浏览器登录：插件自己开一个全新 profile 的 Edge/Chrome（等价无痕，不碰
           // 日常浏览器的登录态），用户在窗口里登录，插件从 localStorage 收割
           // token 并用模型目录校验。每次登录一个 profile、用完即删；accountId 用
           // 网页里的用户名，宿主据此把多个账号各存一格，429/5xx 时自动切下一个。
@@ -403,41 +466,7 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
           async authorize(_inputs, { signal } = {}) {
             // 先确认本机有浏览器：没有就当场失败，别先说「已弹出」再报错。
             await browserModule.browserExecutable()
-            const harvesting = browserModule.startBrowserHarvest({
-              deadlineMs: WEB_SIGNIN_WAIT_MS,
-              startUrl: AGNES_WEB_URL,
-            })
-            harvesting.promise.catch(() => {})
-            // 兜底定时器比收割自身的截止时间晚一点：正常超时由收割给出
-            // 「登录超时」，这里只在收割没按时返回时强制收尾。
-            const cleanup = setTimeout(() => { harvesting.abort().catch(() => {}) }, WEB_SIGNIN_WAIT_MS + 5000)
-            // 别让兜底定时器拖住宿主事件循环（测试里会变成超时后不退出）。
-            cleanup.unref?.()
-            const onAbort = () => { harvesting.abort().catch(() => {}) }
-            if (signal?.aborted) onAbort()
-            else if (typeof signal?.addEventListener === "function") signal.addEventListener("abort", onAbort, { once: true })
-            return {
-              url: "",
-              opened: true, // 浏览器已由本插件弹出，宿主不要再开 url
-              instructions: "已弹出专用浏览器窗口（Edge/Chrome，独立 profile，未登录状态）：请在这个新窗口里登录 Agnes 账号——不要用你日常的浏览器窗口，那边登录不会被这里看到。登录成功后本流程自动继续。",
-              method: "auto",
-              async callback(_code, { signal: callbackSignal } = {}) {
-                if (callbackSignal?.aborted) onAbort()
-                else if (typeof callbackSignal?.addEventListener === "function") callbackSignal.addEventListener("abort", onAbort, { once: true })
-                let harvested
-                try {
-                  try {
-                    harvested = await harvesting.promise
-                  } catch (error) {
-                    return { type: "failed", error: shortError(error) }
-                  }
-                  return await webSignInResult(harvested.session, { fetchImpl, nowMs: nowMsImpl() })
-                } finally {
-                  clearTimeout(cleanup)
-                  await closeHarvest(harvested, browserModule)
-                }
-              },
-            }
+            return signInByWindow(browserModule, { ...(signal ? { signal } : {}), fetchImpl, nowMsImpl })
           },
         },
         {
@@ -635,6 +664,7 @@ export const _internal = {
   OFFICIAL_SITE,
   AGNES_WEB_URL,
   WEB_SIGNIN_WAIT_MS,
+  BORROW_READ_WAIT_MS,
   DESKTOP_WAIT_MS,
   DPAPI_TIMEOUT_MS,
   BOOTSTRAP,

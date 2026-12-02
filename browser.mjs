@@ -11,11 +11,11 @@
 // Agnes Code 网页版（app.agnes-ai.com，Next.js）登录成功后把会话写进
 // localStorage：token（Bearer 用的 JWT）、userinfo（JSON，含显示名/uid）。
 import { spawn } from "node:child_process"
-import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { access, copyFile, cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { createHash, randomBytes } from "node:crypto"
 import { createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
-import { join, dirname, resolve } from "node:path"
+import { join, basename, dirname, resolve } from "node:path"
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -361,6 +361,8 @@ async function evaluate(page, expression) {
 }
 
 const AGNES_WEB_ORIGIN = /^https:\/\/app\.agnes-ai\.com\//i
+// 登录页（不带 client=agnes-code：那个参数会把登录后的标签页甩给 agnes:// 桌面端协议）。
+export const AGNES_WEB_URL = "https://app.agnes-ai.com/login"
 
 const isText = (value) => typeof value === "string" && value.length > 0
 const parseJson = (raw) => {
@@ -466,6 +468,102 @@ async function waitForSession({ browser, page, isAborted, deadlineMs }) {
       throw timeoutError(`登录超时（${durationLabel(deadlineMs)}内没有检测到 Agnes Code 登录）；最后页面：${hint}`)
     }
     await sleep(1500)
+  }
+}
+
+// 日常浏览器里的已登录会话：用从**日常 profile 拷贝**的 extra 目录把它的 Cookie /
+// localStorage 借过来（Edge/Chrome 运行中允许复制这样的子目录，主 profile 里正被
+// 逐个锁住的 Cookies 库就绕开了）。拷之前先排除 Cache / Code Cache / GPUCache 这类
+// 纯缓存，几十 MB 就够。凭据只进临时 profile，收尾随 profile 一起删。
+const BORROW_SKIP = /^(Cache|Code Cache|GPUCache|GPUCache\..*|ShaderCache|DawnCache|GrShaderCache|GraphiteDawnCache|Service Worker|CacheStorage|Crashpad|BrowserMetrics.*|component_crx_cache|extensions_crx_cache|Sessions|Current Session|Current Tabs|Last Session|Last Tabs)$/i
+const BORROW_CAP_BYTES = 512 * 1024 * 1024
+
+export async function snapshotBrowserProfile(userDataDir, dest, { exclude = [], maxBytes = BORROW_CAP_BYTES } = {}) {
+  await mkdir(dest, { recursive: true })
+  let bytes = 0
+  let capped = false
+  const statePath = join(userDataDir, "Local State")
+  await copyFile(statePath, join(dest, "Local State")).catch(() => {})
+  const sub = join(userDataDir, "Default")
+  for (const entry of await readdir(sub, { withFileTypes: true })) {
+    if (BORROW_SKIP.test(entry.name) || exclude.includes(entry.name)) continue
+    const from = join(sub, entry.name)
+    const to = join(dest, "Default", entry.name)
+    try {
+      if (entry.isDirectory()) {
+        await cp(from, to, { recursive: true, filter: (src) => !BORROW_SKIP.test(basename(src)) && !exclude.includes(basename(src)) })
+      } else if (entry.isFile()) {
+        await copyFile(from, to)
+      } else {
+        continue
+      }
+      bytes += await dirSize(to)
+    } catch {
+      continue // 正被写的小文件（History 之类）拷不动就算了，凭据不在那里
+    }
+    if (bytes > maxBytes) { capped = true; break }
+  }
+  return { dest, bytes, capped }
+}
+
+async function dirSize(path) {
+  const info = await stat(path).catch(() => undefined)
+  if (!info) return 0
+  if (!info.isDirectory()) return info.size
+  const entries = await readdir(path, { withFileTypes: true }).catch(() => [])
+  let total = 0
+  for (const entry of entries) total += await dirSize(join(path, entry.name))
+  return total
+}
+
+// 日常浏览器用户数据目录：Windows 上找最近改过的 Edge → Chrome profile。
+export async function installedBrowserProfiles({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+  const candidates = platform === "win32"
+    ? [
+        ["Edge", join(env.LOCALAPPDATA ?? "", "Microsoft", "Edge", "User Data")],
+        ["Chrome", join(env.LOCALAPPDATA ?? "", "Google", "Chrome", "User Data")],
+      ]
+    : platform === "darwin"
+      ? [
+          ["Edge", join(home, "Library", "Application Support", "Microsoft Edge")],
+          ["Chrome", join(home, "Library", "Application Support", "Google", "Chrome")],
+        ]
+      : [
+          ["Edge", join(env.XDG_CONFIG_HOME || join(home, ".config"), "microsoft-edge")],
+          ["Chrome", join(env.XDG_CONFIG_HOME || join(home, ".config"), "google-chrome")],
+        ]
+  const found = []
+  for (const [name, dir] of candidates) {
+    const info = await stat(join(dir, "Local State")).catch(() => undefined)
+    if (!info?.isFile()) continue
+    const modified = await stat(join(dir, "Default", "Network", "Cookies")).then((s) => s.mtimeMs).catch(() => info.mtimeMs)
+    found.push({ name, dir, modified })
+  }
+  return found.sort((a, b) => b.modified - a.modified)
+}
+
+/** 借日常浏览器的登录态：有可用的 app.agnes-ai.com 网页会话就返回 { session }，
+ *  没有（或读不出来）返回 undefined，由调用方退回去开窗口登录。
+ *  只读：日常 profile 一个字节都不写，拷出来的副本用完即删。 */
+export async function borrowBrowserSession({ deadlineMs = 45_000, profilePath = freshSigninProfile(), open = openBrowser, profiles = () => installedBrowserProfiles(), snapshot = snapshotBrowserProfile, removeProfileImpl = removeProfile } = {}) {
+  const profile = (await profiles())[0]
+  if (!profile) return undefined
+  try {
+    await snapshot(profile.dir, profilePath)
+    const result = await open({ headless: false, startUrl: AGNES_WEB_URL, profilePath })
+    try {
+      const found = await waitForSession({ browser: result.browser, page: { value: result.page }, isAborted: () => false, deadlineMs }).catch((error) => {
+        if (!/登录超时/.test(String(error?.message))) throw error
+        return undefined
+      })
+      return found ? { ...found, browserName: profile.name } : undefined
+    } finally {
+      await result.browser.close().catch(() => {})
+      await result.release().catch(() => {})
+    }
+  } finally {
+    // 借不到也得关掉：这个窗口是临时副本，不是给用户登录用的一半成品。
+    await removeProfileImpl(profilePath)
   }
 }
 

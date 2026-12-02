@@ -21,11 +21,13 @@ const {
   ID,
   AGNES_WEB_URL,
   WEB_SIGNIN_WAIT_MS,
+  BORROW_READ_WAIT_MS,
 } = _internal
 
 // 登录方式按 label 取，避免测试绑死 methods 里的下标（新增方式不该改动旧测试）。
 const methodByLabel = (plugin, re) => plugin.auth.methods.find((m) => re.test(m.label))
-const browserMethod = (plugin) => methodByLabel(plugin, /浏览器登录/)
+const borrowMethod = (plugin) => methodByLabel(plugin, /^复用浏览器登录态/)
+const browserMethod = (plugin) => methodByLabel(plugin, /^浏览器登录/)
 const desktopMethod = (plugin) => methodByLabel(plugin, /桌面端/)
 const pasteMethod = (plugin) => methodByLabel(plugin, /粘贴/)
 
@@ -531,7 +533,7 @@ test("module export is a plugin factory", async () => {
   const plugin = await AgnesPlugin()
   assert.equal(typeof plugin.config, "function")
   assert.equal(typeof plugin.auth.checkin, "function")
-  assert.equal(plugin.auth.methods.length, 3)
+  assert.equal(plugin.auth.methods.length, 4)
 })
 
 // ---------------------------------------------------------------- 浏览器登录
@@ -539,8 +541,8 @@ test("module export is a plugin factory", async () => {
 const b64 = (value) => Buffer.from(JSON.stringify(value)).toString("base64url")
 const jwt = (claims) => `${b64({ alg: "HS256", typ: "JWT" })}.${b64(claims)}.sig`
 
-function fakeBrowserModule({ token, username, uid, reject, profilePath = "/tmp/profile-1" } = {}) {
-  const calls = { startUrl: undefined, deadlineMs: undefined, aborted: 0, close: 0, release: 0 }
+function fakeBrowserModule({ token, username, uid, reject, profilePath = "/tmp/profile-1", borrowed } = {}) {
+  const calls = { startUrl: undefined, deadlineMs: undefined, aborted: 0, close: 0, release: 0, borrowDeadlineMs: undefined }
   const cleaned = []
   const close = async () => { calls.close++ }
   const release = async () => { calls.release++ }
@@ -548,6 +550,11 @@ function fakeBrowserModule({ token, username, uid, reject, profilePath = "/tmp/p
     calls,
     cleaned,
     browserExecutable: async () => "/fake/edge",
+    borrowBrowserSession: async ({ deadlineMs }) => {
+      calls.borrowDeadlineMs = deadlineMs
+      if (borrowed instanceof Error) throw borrowed
+      return borrowed
+    },
     startBrowserHarvest: ({ deadlineMs, startUrl }) => {
       calls.startUrl = startUrl
       calls.deadlineMs = deadlineMs
@@ -562,12 +569,12 @@ function fakeBrowserModule({ token, username, uid, reject, profilePath = "/tmp/p
   }
 }
 
-test("browser login is listed first and hands the host no url to open", async () => {
+test("borrow method is listed first; the window login hands the host no url to open", async () => {
   const browserModule = fakeBrowserModule({ token: jwt({ exp: 0 }) })
   const plugin = createPlugin({ browserModule })
   const method = browserMethod(plugin)
   assert.ok(method, "缺少浏览器登录方式")
-  assert.equal(plugin.auth.methods[0], method)
+  assert.equal(plugin.auth.methods[0], borrowMethod(plugin))
   assert.equal(method.type, "oauth")
   assert.equal(method.prompts, undefined)
   const out = await method.authorize({}, {})
@@ -577,6 +584,42 @@ test("browser login is listed first and hands the host no url to open", async ()
   assert.match(out.instructions, /专用浏览器窗口/)
   assert.equal(browserModule.calls.startUrl, AGNES_WEB_URL)
   assert.equal(browserModule.calls.deadlineMs, WEB_SIGNIN_WAIT_MS)
+  await out.callback()
+})
+
+test("borrowing the daily browser session signs in without any window when the account is live", async () => {
+  const token = jwt({ username: "alice", uid: "u1", exp: Math.floor(Date.now() / 1000) + 3600 })
+  const borrowed = { session: { token, username: "alice", uid: "u1" }, browserName: "Edge" }
+  const browserModule = fakeBrowserModule({ borrowed })
+  const fetchImpl = async (url) => new Response(JSON.stringify({ data: [] }), { status: 200 })
+  const plugin = createPlugin({ browserModule, fetchImpl })
+  const method = borrowMethod(plugin)
+  assert.equal(method.type, "oauth")
+  const out = await method.authorize({}, {})
+  assert.equal(out.type, "success")
+  assert.equal(out.key, token)
+  assert.equal(out.accountId, "alice")
+  assert.equal(out.metadata.source, "borrowed")
+  assert.equal(browserModule.calls.borrowDeadlineMs, BORROW_READ_WAIT_MS)
+  assert.equal(browserModule.calls.startUrl, undefined, "借到会话就不该再开窗口")
+})
+
+test("borrowing falls back to a window login when the daily browser has no Agnes session", async () => {
+  const browserModule = fakeBrowserModule({ token: jwt({ exp: 0 }), borrowed: undefined })
+  const plugin = createPlugin({ browserModule })
+  const out = await borrowMethod(plugin).authorize({}, {})
+  assert.equal(out.opened, true)
+  assert.match(out.instructions, /没有找到已登录的 Agnes 网页账号/)
+  assert.equal(browserModule.calls.startUrl, AGNES_WEB_URL)
+  await out.callback()
+})
+
+test("borrowing falls back to a window login when the copy or browser launch fails", async () => {
+  const browserModule = fakeBrowserModule({ token: jwt({ exp: 0 }), borrowed: new Error("copy failed: EBUSY") })
+  const plugin = createPlugin({ browserModule })
+  const out = await borrowMethod(plugin).authorize({}, {})
+  assert.equal(out.opened, true)
+  assert.equal(browserModule.calls.startUrl, AGNES_WEB_URL)
   await out.callback()
 })
 
