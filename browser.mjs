@@ -511,14 +511,14 @@ async function copyTree(from, to, onSkip) {
 
 export async function snapshotBrowserProfile(userDataDir, dest, { exclude = [], maxBytes = BORROW_CAP_BYTES } = {}) {
   await mkdir(join(dest, "Default"), { recursive: true })
-  await copyFile(join(userDataDir, "Local State"), join(dest, "Local State")).catch(() => {})
+  let skipped = 0
+  const onSkip = () => { skipped++ }
+  await copyFile(join(userDataDir, "Local State"), join(dest, "Local State")).catch(onSkip)
   const sub = join(userDataDir, "Default")
   const names = (await readdir(sub, { withFileTypes: true }).catch(() => []))
     .filter((entry) => !BORROW_SKIP.test(entry.name) && !exclude.includes(entry.name))
     .map((entry) => entry.name)
     .filter((name) => BORROW_PRIORITY.includes(name))
-  let skipped = 0
-  const onSkip = () => { skipped++ }
   let bytes = 0
   for (const name of names) {
     const to = join(dest, "Default", name)
@@ -570,7 +570,13 @@ export async function installedBrowserProfiles({ env = process.env, platform = p
  *  按最近使用顺序逐个试（Edge 与 Chrome 都可能装着），任一借到即返回；
  *  只读：日常 profile 一个字节都不写，拷出来的副本用完即删。 */
 export async function borrowBrowserSession({ deadlineMs = 45_000, profilePath = freshSigninProfile(), open = openBrowser, profiles = () => installedBrowserProfiles(), snapshot = snapshotBrowserProfile, removeProfileImpl = removeProfile } = {}) {
-  const candidates = await profiles().catch(() => [])
+  let candidates
+  try {
+    candidates = await profiles()
+  } catch (error) {
+    console.error(`[agnes-code] 复用登录态：探测浏览器目录失败：${error?.message ?? error}`)
+    return undefined
+  }
   if (!candidates.length) {
     console.error("[agnes-code] 复用登录态：本机没找到 Edge/Chrome 用户数据目录")
     return undefined

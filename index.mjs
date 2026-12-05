@@ -43,8 +43,8 @@ const BALANCE_PATH = "/api/v2/subscription/credits-balance"
 const OFFICIAL_SITE = "https://agnes-ai.com/agnescode"
 // Agnes Code 网页版登录页（app.agnes-ai.com）。不带 client=agnes-code：那个参数
 // 会让网页在登录后跳 agnes://auth/callback 交给桌面端，标签页离开网页源，收割
-// 就拿不到 localStorage；这里只借网页登录拿 token。
-const AGNES_WEB_URL = "https://app.agnes-ai.com/login"
+// 就拿不到 localStorage；这里只借网页登录拿 token。地址只由 browser.mjs 定义一份。
+const AGNES_WEB_URL = browserDefault.AGNES_WEB_URL
 // 浏览器登录等待用户手动完成的窗口。
 const WEB_SIGNIN_WAIT_MS = 5 * 60 * 1000
 // 借用日常浏览器登录态时，等拷贝出的 profile 打开网页并读到会话的上限（含拷贝）。
@@ -255,7 +255,7 @@ async function readDesktopCredential({ homedir = osHomedir(), platform = process
   const dataDirs = [join(env.APPDATA ?? join(homedir, "AppData", "Roaming"), "AgnesCode")]
 
   const problems = []
-  const tryDecrypt = async (statePath, keyBlob, raw, sessionPath, siteHint) => {
+  const tryDecrypt = async (statePath, keyBlob, raw, sessionPath) => {
     // 同一次登录里主密钥解出一次就缓存：轮询时不必每 2 秒再起一次 PowerShell。
     let key = keyCache?.get(statePath)
     if (!key) {
@@ -699,9 +699,12 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
       // 按账号实时拉目录（模型增删、thinking 标记可能随时间变）。
       async models(provider, { auth } = {}) {
         if (auth?.type !== "api" || !auth.key) return provider.models
+        // 站点优先看 provider.api（宿主一定给），再退回账号 metadata：中国站账号
+        // 拿 .cn token 打 .com 目录会 401，被误报成「凭据失效」。
+        const site = /agnes-ai\.cn\b/.test(String(provider?.api ?? "")) ? "cn" : auth.metadata?.site
         let res
         try {
-          res = await fetchModels(auth.key, fetchImpl)
+          res = await fetchModels(auth.key, fetchImpl, site)
         } catch {
           // 网络失败保留原列表，与目录接口非 2xx 同待遇。
           return provider.models

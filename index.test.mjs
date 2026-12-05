@@ -159,6 +159,55 @@ test("readDesktopCredential reads the 2.x account store and maps the China site"
   assert.match(cred.source, /account[/\\]abc123\.enc$/)
 })
 
+test("readDesktopCredential survives broken 2.x records and reports them", async () => {
+  const key = randomBytes(32)
+  const keyBlob = Buffer.concat([Buffer.from("DPAPI", "latin1"), key])
+  const stateFile = Buffer.from(JSON.stringify({ os_crypt: { encrypted_key: keyBlob.toString("base64") } }))
+  const good = { version: 2, environment: "global\u0000https://api-agnes-code.agnes-ai.com|https://app.agnes-ai.com/login", token: "jwt.good", user: { username: "u2" }, refreshedAt: 1 }
+  const dir = pjoin("/w/Roaming", "AgnesCode")
+  const accountDir = pjoin(dir, "agh", "account")
+  const readdirOnly = (names) => (path) => (path.endsWith(accountDir) ? names : [])
+
+  // Local State 坏 JSON：归为「有数据但读不出来」，不是「没装」。
+  await assert.rejects(
+    readDesktopCredential({
+      platform: "win32", env: { APPDATA: "/w/Roaming" }, homedir: "/home/t",
+      readFileImpl: fixtureFs({ [pjoin(dir, "electron", "Local State")]: Buffer.from("{not json") }),
+      readdirImpl: () => [],
+      dpapiImpl: async (blob) => blob,
+    }),
+    (e) => e.code === "unreadable",
+  )
+
+  // 第一条解密失败跳过，第二条可用就取第二条。
+  const cred = await readDesktopCredential({
+    platform: "win32", env: { APPDATA: "/w/Roaming" }, homedir: "/home/t",
+    readFileImpl: fixtureFs({
+      [pjoin(dir, "electron", "Local State")]: stateFile,
+      [pjoin(accountDir, "a.enc")]: Buffer.from(frame(randomBytes(32), good).toString("base64"), "utf8"),
+      [pjoin(accountDir, "b.enc")]: Buffer.from(frame(key, good).toString("base64"), "utf8"),
+    }),
+    readdirImpl: readdirOnly(["a.enc", "b.enc"]),
+    dpapiImpl: async (blob) => blob,
+  })
+  assert.equal(cred.key, "jwt.good")
+  assert.equal(cred.username, "u2")
+
+  // 记录里没有 token：留痕后报 unreadable，不把空凭据当成功。
+  await assert.rejects(
+    readDesktopCredential({
+      platform: "win32", env: { APPDATA: "/w/Roaming" }, homedir: "/home/t",
+      readFileImpl: fixtureFs({
+        [pjoin(dir, "electron", "Local State")]: stateFile,
+        [pjoin(accountDir, "c.enc")]: Buffer.from(frame(key, { version: 2, environment: "global", user: { username: "x" } }).toString("base64"), "utf8"),
+      }),
+      readdirImpl: readdirOnly(["c.enc"]),
+      dpapiImpl: async (blob) => blob,
+    }),
+    (e) => e.code === "unreadable",
+  )
+})
+
 test("China-site accounts are saved under the agnes-code-cn provider", () => {
   assert.equal(siteFromEnvironment("cn\u0000https://api-agnes-code.agnes-ai.cn|https://app.agnes-ai.cn/login"), "cn")
   assert.equal(siteFromEnvironment("global\u0000https://api-agnes-code.agnes-ai.com|https://app.agnes-ai.com/login"), "com")
@@ -494,6 +543,9 @@ test("config hook declares the chat-completions provider without clobbering user
   const legacy = { provider: { [ID]: { name: "Agnes" } } }
   await plugin.config(legacy)
   assert.equal(legacy.provider[ID].name, "Agnes Code")
+  const legacyCn = { provider: { [SITES.cn.provider]: { name: "Agnes（中国站）" } } }
+  await plugin.config(legacyCn)
+  assert.equal(legacyCn.provider[SITES.cn.provider].name, "Agnes Code（中国站）")
 
   const existing = { provider: { [ID]: { name: "mine" } } }
   await plugin.config(existing)
@@ -536,6 +588,19 @@ test("models hook maps the live catalog and keeps the old list on network failur
   await assert.rejects(malformed.provider.models({ models: {} }, { auth: { type: "api", key: "k" } }))
 })
 
+test("models hook asks the China gateway for China-site accounts", async () => {
+  let seen
+  const plugin = createPlugin({
+    fetchImpl: async (url) => {
+      seen = String(url)
+      return jsonRes({ data: [MODEL_ENTRY] })
+    },
+  })
+  const rows = await plugin.provider.models({ api: SITES.cn.gateway, models: {} }, { auth: { type: "api", key: "k" } })
+  assert.equal(seen, `${SITES.cn.gateway}/models`)
+  assert.ok(rows["agnes-3.0-flash"])
+})
+
 const BALANCE = { total_balance: 600, time_sensitive_balance: 600, permanent_balance: 0, level: 0, level_name: "" }
 
 test("usage maps the balance into quota windows", async () => {
@@ -556,6 +621,16 @@ test("usage maps the balance into quota windows", async () => {
   const expired = createPlugin({ fetchImpl: async () => jsonRes({}, 401) })
   const err = await expired.auth.usage(async () => ({ type: "api", key: "k" }))
   assert.equal(err.signIn, "expired")
+})
+
+test("usage asks the China points host for China-site accounts", async () => {
+  let seen
+  const plugin = createPlugin({ fetchImpl: async (url) => {
+    seen = String(url)
+    return jsonRes({ code: "000000", message: "success", data: BALANCE })
+  } })
+  await plugin.auth.usage(async () => ({ type: "api", key: "k", metadata: { site: "cn" } }))
+  assert.equal(seen, `${SITES.cn.points}/api/v2/subscription/credits-balance`)
 })
 
 const checkinFetch = (balanceSequence) => {
