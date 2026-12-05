@@ -15,14 +15,17 @@
 //   模型目录  GET  https://api-agnes-code.agnes-ai.com/v1/models
 //   积分余额  GET  https://api.agnes-ai.com/api/v2/subscription/credits-balance
 //
-// 本插件复用这份登录态，并提供三种登录方式：①浏览器登录（推荐，可多账号）——
-// 插件开一个全新 profile 的 Edge/Chrome，用户在窗口里登录 app.agnes-ai.com，
-// 插件从 localStorage 收割 token，profile 用完即删；②解出桌面端会话（同用户同
-// 机器的 DPAPI 即可解，无需密钥口令，仅 Windows；magpie 的 oauth 方式，没解到时
-// 给出官网链接并轮询，等用户去装/重开桌面端）；③让用户手动粘贴 accessToken。
+// 本插件复用这份登录态，并提供四种登录方式：①复用日常浏览器登录态——只读拷贝
+// 日常 Edge/Chrome profile 里除缓存外的部分到临时 profile，读出会话后即删；
+// ②浏览器登录（可多账号）——全新 profile 的 Edge/Chrome，用户在窗口里登录
+// app.agnes-ai.com，插件从 localStorage 收割 token，profile 用完即删；③解出
+// 桌面端会话（同用户同机器的 DPAPI 即可解，无需密钥口令，仅 Windows；magpie 的
+// oauth 方式，没解到时给出官网链接并轮询，等用户去装/重开桌面端；2.x 的
+// agh/account/*.enc 与 1.x 的 code-auth-session.v1 都支持）；④手动粘贴 accessToken。
 // 积分「每日登录送 600」（免费档）由服务端随当日会话发放、无领取接口，
 // auth.checkin 用发放前后余额差观测：涨了记 claimed，没涨不谎称已签——
 // 记 inactive 并说明未观测到（宿主把 done 渲染成「今日已签到」，是没发生的断言）。
+// 观测按状态等：轮询余额，一涨即收工，等不到才用完有界的轮询次数。
 
 import { spawn } from "node:child_process"
 import { createDecipheriv } from "node:crypto"
@@ -54,6 +57,9 @@ const DPAPI_TIMEOUT_MS = 15000
 // 等待「用户去装/重开桌面端并登录」的窗口与轮询间隔。
 const DESKTOP_POLL_MS = 2000
 const DESKTOP_WAIT_MS = 5 * 60 * 1000
+// 签到观测发放：轮询次数与间隔（共 ≤6s）。按状态提前收工，不等满。
+const GRANT_POLL_MS = 1500
+const GRANT_POLLS = 4
 
 // 模型目录读不到时的启动表（2026-11-01 实测快照；models 钩子会用实时目录覆盖）。
 const BOOTSTRAP = [
@@ -488,6 +494,18 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
     return data
   }
 
+  // 发放是异步的：按状态等——余额一涨就收工，等不到才用完次数。次数有界，
+  // 测试数的是轮询/等待次数而不是墙钟（墙钟断言在负载下会假红，见上游 #1948）。
+  async function observeGrant({ key, site, before, readBalance, sleep }) {
+    let after = before
+    for (let attempt = 0; attempt < GRANT_POLLS; attempt += 1) {
+      await sleep(GRANT_POLL_MS)
+      after = await readBalance(key, site)
+      if (after.total_balance > before.total_balance) break
+    }
+    return after
+  }
+
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
@@ -678,10 +696,9 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
         // 会话活跃 touch：与桌面端启动时同类只读请求。
         await fetchModels(auth.key, fetchImpl, site).catch(() => null)
         await fetchBalance(auth.key, fetchImpl, site).catch(() => null)
-        await sleep(2500)
         let after
         try {
-          after = await readBalance(auth.key, site)
+          after = await observeGrant({ key: auth.key, site, before, readBalance, sleep })
         } catch (error) {
           if (error?.signIn === "expired") throw error
           return { outcome: "failed", message: error?.message ?? "积分余额读取失败" }
@@ -762,6 +779,8 @@ export const _internal = {
   BORROW_READ_WAIT_MS,
   DESKTOP_WAIT_MS,
   DPAPI_TIMEOUT_MS,
+  GRANT_POLL_MS,
+  GRANT_POLLS,
   BOOTSTRAP,
   ID,
 }

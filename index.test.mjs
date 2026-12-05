@@ -22,6 +22,7 @@ const {
   AGNES_WEB_URL,
   WEB_SIGNIN_WAIT_MS,
   BORROW_READ_WAIT_MS,
+  GRANT_POLLS,
   SITES,
   authResult,
   siteFromEnvironment,
@@ -584,6 +585,13 @@ test("models hook maps the live catalog and keeps the old list on network failur
     (e) => e.signIn === "expired",
   )
 
+  // 5xx 是「未知」，保留上次目录，不当作凭据失效。
+  const down = createPlugin({ fetchImpl: async () => ({ ok: false, status: 502, json: async () => ({}) }) })
+  assert.deepEqual(
+    await down.provider.models({ models: { kept: true } }, { auth: { type: "api", key: "k" } }),
+    { kept: true },
+  )
+
   const malformed = createPlugin({ fetchImpl: async () => jsonRes({ data: {} }) })
   await assert.rejects(malformed.provider.models({ models: {} }, { auth: { type: "api", key: "k" } }))
 })
@@ -621,6 +629,25 @@ test("usage maps the balance into quota windows", async () => {
   const expired = createPlugin({ fetchImpl: async () => jsonRes({}, 401) })
   const err = await expired.auth.usage(async () => ({ type: "api", key: "k" }))
   assert.equal(err.signIn, "expired")
+})
+
+// 上游标准：读失败/解析失败 = 未知，不是「登录失效」。只有明确的鉴权答复才让用户重登。
+test("a 5xx or a cut-off body is an error, not a dead sign-in", async () => {
+  const gatewayDown = createPlugin({ fetchImpl: async () => ({ ok: false, status: 502, json: async () => { throw new SyntaxError("Unexpected token <") } }) })
+  const out = await gatewayDown.auth.usage(async () => ({ type: "api", key: "k" }))
+  assert.equal(out.signIn, undefined)
+  assert.match(out.error, /HTTP 502/)
+  assert.deepEqual(out.windows, [])
+
+  const cutOff = createPlugin({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected end of JSON input") } }) })
+  const out2 = await cutOff.auth.usage(async () => ({ type: "api", key: "k" }))
+  assert.equal(out2.signIn, undefined)
+  assert.ok(out2.error)
+
+  const down = createPlugin({ fetchImpl: async () => ({ ok: false, status: 500, json: async () => ({}) }), sleepImpl: async () => {} })
+  const checked = await down.auth.checkin(async () => ({ type: "api", key: "k" }))
+  assert.equal(checked.outcome, "failed")
+  assert.match(checked.message, /HTTP 500/)
 })
 
 test("usage asks the China points host for China-site accounts", async () => {
@@ -683,6 +710,41 @@ test("check-in propagates dead sessions as signIn expired", async () => {
     dead.auth.checkin(async () => ({ type: "api", key: "k" })),
     (e) => e.signIn === "expired",
   )
+})
+
+// 按状态等：余额一涨就收工；等不到才用完轮询预算。数的是代码里的轮询/等待次数，
+// 不是墙钟（负载下的时间断言会假红，见上游 #1948）。
+test("check-in stops polling once the grant lands and gives up after the budget", async () => {
+  const make = (sequence) => {
+    let balanceCalls = 0
+    let sleeps = 0
+    const plugin = createPlugin({
+      fetchImpl: async (input) => {
+        const url = String(input)
+        if (url.includes("credits-balance")) {
+          balanceCalls += 1
+          const value = sequence[Math.min(balanceCalls - 1, sequence.length - 1)]
+          return jsonRes({ code: "000000", data: { ...BALANCE, total_balance: value } })
+        }
+        if (url.includes("/v1/models")) return jsonRes({ data: [] })
+        throw new Error(`unexpected ${url}`)
+      },
+      sleepImpl: async () => { sleeps += 1 },
+    })
+    return { plugin, counts: () => ({ balanceCalls, sleeps }) }
+  }
+
+  // before=600、touch=600、poll1=600、poll2=1200 → 2 次轮询后收工。
+  const early = make([600, 600, 600, 1200])
+  const out = await early.plugin.auth.checkin(async () => ({ type: "api", key: "k" }))
+  assert.deepEqual(out, { outcome: "claimed", credit: 600, message: "每日登录积分 +600" })
+  assert.deepEqual(early.counts(), { balanceCalls: 4, sleeps: 2 })
+
+  // 一直不涨 → 用完 GRANT_POLLS 次轮询才报 inactive。
+  const budget = make([600])
+  const out2 = await budget.plugin.auth.checkin(async () => ({ type: "api", key: "k" }))
+  assert.equal(out2.outcome, "inactive")
+  assert.deepEqual(budget.counts(), { balanceCalls: 2 + GRANT_POLLS, sleeps: GRANT_POLLS })
 })
 
 test("module export is a plugin factory", async () => {

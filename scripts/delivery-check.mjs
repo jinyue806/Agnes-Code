@@ -22,6 +22,8 @@ const steps = [
   hasBun && { name: "bun test", command: "bun test" },
   hasBun && !skipTz && { name: "TZ=UTC bun test", command: "bun test", env: { TZ: "UTC" } },
   hasBun && !skipTz && { name: "TZ=America/Los_Angeles bun test", command: "bun test", env: { TZ: "America/Los_Angeles" } },
+  // 本仓工作副本是 CRLF，cr-at-eol 避免把行尾 \r 误报成 trailing whitespace。
+  { name: "git diff --check", command: "git -c core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol diff --check" },
   { name: "node scripts/gate.mjs", command: "node scripts/gate.mjs" },
 ].filter(Boolean)
 

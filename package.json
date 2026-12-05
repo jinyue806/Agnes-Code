@@ -1,6 +1,6 @@
 {
   "name": "agnes-code",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Agnes Code desktop sign-in as an OpenCode/magpie provider: OpenAI-compatible chat gateway, live model catalog, daily check-in and points balance",
   "type": "module",
   "main": "./index.mjs",
