@@ -633,6 +633,25 @@ test("usage asks the China points host for China-site accounts", async () => {
   assert.equal(seen, `${SITES.cn.points}/api/v2/subscription/credits-balance`)
 })
 
+test("outbound requests pin redirect:error, a timeout signal and the bearer header", async () => {
+  const seen = []
+  const plugin = createPlugin({ fetchImpl: async (url, init) => {
+    seen.push({ url: String(url), init })
+    return String(url).includes("credits-balance")
+      ? jsonRes({ code: "000000", message: "success", data: BALANCE })
+      : jsonRes({ data: [MODEL_ENTRY] })
+  } })
+  await plugin.provider.models({ models: {} }, { auth: { type: "api", key: "k" } })
+  await plugin.auth.usage(async () => ({ type: "api", key: "k" }))
+  assert.equal(seen.length, 2)
+  for (const { url, init } of seen) {
+    assert.equal(init.redirect, "error", url)
+    assert.ok(init.signal, `${url} 缺少超时 signal`)
+    assert.equal(init.headers.authorization, "Bearer k", url)
+    assert.match(String(init.headers.accept), /json/, url)
+  }
+})
+
 const checkinFetch = (balanceSequence) => {
   let calls = 0
   return async (input) => {

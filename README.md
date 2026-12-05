@@ -17,11 +17,15 @@ Agnes 在 registry 里有两个入口，都保留（[#614](https://github.com/ma
 
 两者是 Agnes 同一个账号体系下的**两个不同产品**：各自读各自产品的余额读数，装的模型与端点也不同，装两个不会重复也不会互相替代。
 
-English: two entries serve Agnes. This one reuses the Agnes Code desktop's
-saved session (Windows) or a pasted `accessToken` and calls the Agnes Code
-gateway; the `agnes` entry signs in to Agnes AI international in Chrome and
-meters that product's plans and USD balance. Same account system, different
-products: neither entry replaces the other.
+English: two entries serve Agnes. This one signs in to Agnes Code four ways —
+borrowing the already signed-in Edge/Chrome session (read-only copy, no login
+needed), a dedicated browser window on a fresh profile (multi-account), the
+Agnes Code desktop's saved session (Windows, including the 2.x client), or a
+pasted `accessToken` / web token — and calls the Agnes Code gateway; China-site
+accounts are routed to the `agnes-code-cn` provider. The `agnes` entry signs in
+to Agnes AI international in Chrome and meters that product's plans and USD
+balance. Same account system, different products: neither entry replaces the
+other.
 
 ## 登录什么
 
@@ -73,6 +77,7 @@ products: neither entry replaces the other.
 - 模型调用：`POST https://api-agnes-code.agnes-ai.com/v1/chat/completions`（OpenAI chat 协议，`Authorization: Bearer <accessToken>`，思考在 `reasoning_content`）。
 - 模型目录：`GET https://api-agnes-code.agnes-ai.com/v1/models`。
 - 积分：`GET https://api.agnes-ai.com/api/v2/subscription/credits-balance`。
+- 中国站账号把以上 host 换成 `api-agnes-code.agnes-ai.cn`（积分同为该 host 的 `/api/v2/subscription/credits-balance`）；`.cn` token 打 `.com` 网关会 401。
 
 ## 风险提示
 
@@ -92,3 +97,11 @@ magpie provider test agnes-code agnes-3.0-flash
 npm test          # = node --test
 # 或 bun test
 ```
+
+提 PR 前跑交付自检（node --test + bun test + TZ 矩阵 + 质量门禁）：
+
+```
+node scripts/delivery-check.mjs
+```
+
+自检清单与「改坏就红」的变异自检表见 [`docs/review-checklist.md`](docs/review-checklist.md)。
