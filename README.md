@@ -31,9 +31,11 @@ products: neither entry replaces the other.
    - 借用走的是「拷贝 profile 再读」，不直接读日常浏览器的 Cookie 库：Edge/Chrome 运行时那个库被独占锁住，新版还有 App-Bound 加密，读不出来；拷贝出来的会话随临时 profile 一起删。
 2. **浏览器登录（多账号）**——插件拉起一个专用浏览器窗口（Edge 优先，找不到用 Chrome）：每次登录都用全新 profile，等价无痕，不读也不碰你日常浏览器的登录态；窗口里登录 [app.agnes-ai.com](https://app.agnes-ai.com/login)，登录成功后插件从页面 `localStorage`、网络请求和 Cookie 收割会话、用模型目录校验，然后自动关窗并删掉 profile。换账号只需再登一次，每个账号在 magpie 里各占一格。可配 `AGNES_CODE_BROWSER` 指定浏览器可执行文件、`AGNES_CODE_BROWSER_PROFILE` 改 profile 根目录（默认 `%LOCALAPPDATA%\magpie\agnes-code\browser-profiles`）。
    - 调试通道用 `--remote-debugging-port`（随机端口、仅绑 127.0.0.1），不用 `--remote-debugging-pipe`：后者会让页面 `navigator.webdriver === true`，Google 账号登录被判「此浏览器或应用可能不安全」直接拒登（2026-12-02 A/B 实测）。
-3. **读取 Agnes Code 桌面端登录态**——本机装有 Agnes Code 桌面版并登录过即可，不用填任何东西。没装/没登录时这一步会给出 [Agnes Code 官网页](https://agnes-ai.com/agnescode) 链接并自动等待：装好登录后自动完成，不用回来点按钮。本机已有数据但读不出来（登录已过期、DPAPI 解不开、会话里没有 accessToken）会直接说明原因，打开桌面端登录或修好后同样自动完成。插件按 Chrome 同款方案解出会话（`Local State` 的 DPAPI 包裹 AES 主密钥 → 解 `code-auth-session.v1` 的 AES-256-GCM），只在本机、当前 Windows 用户下可解，凭据不外传：
-   - Windows：`%APPDATA%\AgnesCode\`；macOS：`~/Library/Application Support/AgnesCode/`（仅粘贴方式）；Linux：`~/.config/AgnesCode/`（仅粘贴方式）。
-   - 会话 JWT 过期会提示打开 Agnes Code 重新登录后重试（桌面端负责续期）。
+3. **读取 Agnes Code 桌面端登录态**——本机装有 Agnes Code 桌面版（含新版 2.x「爱思办公」）并登录过即可，不用填任何东西。没装/没登录时这一步会给出 [Agnes Code 官网页](https://agnes-ai.com/agnescode) 链接并自动等待：装好登录后自动完成，不用回来点按钮。本机已有数据但读不出来（登录已过期、DPAPI 解不开、会话里没有 token）会直接说明原因，打开桌面端登录或修好后同样自动完成。插件按 Chrome 同款方案解出会话（DPAPI 包裹的 AES 主密钥 → AES-256-GCM），只在本机、当前 Windows 用户下可解，凭据不外传：
+   - 1.x：`%APPDATA%\AgnesCode\Local State` + `code-auth-session.v1`
+   - 2.x：`%APPDATA%\AgnesCode\electron\Local State` + `agh\account\*.enc`（base64 包着的同一套 v10 帧，可多账号）
+   - 中国站账号（记录里 `environment` 是 `agnes-ai.cn`）会自动归到 `agnes-code-cn` 供应商，走 `api-agnes-code.agnes-ai.cn` 网关；国际站仍在 `agnes-code` 下。
+   - macOS/Linux 走不到 DPAPI，用粘贴方式。会话 JWT 过期会提示打开桌面端重新登录后重试（续期由桌面端负责）。
 4. **粘贴 accessToken / 网页 token**——桌面端会话里的 JWT，或网页登录后 `app.agnes-ai.com` 的 `token` Cookie 值（JWT 形状），两者都按 Bearer 用；可选填用户名便于区分账号。
 
 每个账号登录一次即得一个 magpie 账号，可多账号故障切换。凭据保存在 magpie 的 `plugin-auth.json`（权限 600），不上传。

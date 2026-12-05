@@ -22,6 +22,9 @@ const {
   AGNES_WEB_URL,
   WEB_SIGNIN_WAIT_MS,
   BORROW_READ_WAIT_MS,
+  SITES,
+  authResult,
+  siteFromEnvironment,
 } = _internal
 
 // 登录方式按 label 取，避免测试绑死 methods 里的下标（新增方式不该改动旧测试）。
@@ -124,6 +127,59 @@ test("readDesktopCredential decrypts the desktop session and reports the usernam
   assert.equal(cred.accountId, "jy960815")
   assert.equal(cred.username, "jy960815")
   assert.match(cred.source, /code-auth-session\.v1$/)
+})
+
+test("readDesktopCredential reads the 2.x account store and maps the China site", async () => {
+  const key = randomBytes(32)
+  const keyBlob = Buffer.concat([Buffer.from("DPAPI", "latin1"), key])
+  const record = {
+    version: 2,
+    environment: "cn\u0000https://api-agnes-code.agnes-ai.cn|https://app.agnes-ai.cn/login",
+    token: "jwt.2x",
+    user: { username: "cn-user" },
+    refreshedAt: Date.now(),
+  }
+  const cred = await readDesktopCredential({
+    platform: "win32",
+    env: { APPDATA: "/w/Roaming" },
+    homedir: "/home/t",
+    readFileImpl: fixtureFs({
+      [pjoin("/w/Roaming", "AgnesCode", "electron", "Local State")]: Buffer.from(JSON.stringify({ os_crypt: { encrypted_key: keyBlob.toString("base64") } })),
+      [pjoin("/w/Roaming", "AgnesCode", "agh", "account", "abc123.enc")]: Buffer.from(frame(key, record).toString("base64"), "utf8"),
+    }),
+    readdirImpl: (path) => {
+      if (path.endsWith(pjoin("agh", "account"))) return ["abc123.enc"]
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" })
+    },
+    dpapiImpl: async (blob) => blob,
+  })
+  assert.equal(cred.key, "jwt.2x")
+  assert.equal(cred.username, "cn-user")
+  assert.equal(cred.site, "cn")
+  assert.match(cred.source, /account[/\\]abc123\.enc$/)
+})
+
+test("China-site accounts are saved under the agnes-code-cn provider", () => {
+  assert.equal(siteFromEnvironment("cn\u0000https://api-agnes-code.agnes-ai.cn|https://app.agnes-ai.cn/login"), "cn")
+  assert.equal(siteFromEnvironment("global\u0000https://api-agnes-code.agnes-ai.com|https://app.agnes-ai.com/login"), "com")
+  assert.equal(siteFromEnvironment(undefined), "com")
+  const cn = authResult({ key: "k", accountId: "u", username: "u", source: "s", site: "cn" })
+  assert.equal(cn.provider, "agnes-code-cn")
+  assert.equal(cn.metadata.site, "cn")
+  const com = authResult({ key: "k", accountId: "u", username: "u", source: "s", site: "com" })
+  assert.equal(com.provider, undefined)
+})
+
+test("config declares both site providers; loader picks the gateway from the account", async () => {
+  const plugin = createPlugin()
+  const cfg = {}
+  await plugin.config(cfg)
+  assert.equal(cfg.provider[SITES.cn.provider].api, "https://api-agnes-code.agnes-ai.cn/v1")
+  assert.deepEqual(await plugin.auth.loader(async () => ({ type: "api", key: "k", metadata: { site: "cn" } })), {
+    baseURL: "https://api-agnes-code.agnes-ai.cn/v1",
+    apiKey: "k",
+  })
+  assert.equal((await plugin.auth.loader(async () => ({ type: "api", key: "k", metadata: { site: "com" } }))).baseURL, CHAT_GATEWAY_BASE)
 })
 
 test("readDesktopCredential rejects expired logins with an actionable message", async () => {

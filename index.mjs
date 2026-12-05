@@ -26,7 +26,7 @@
 
 import { spawn } from "node:child_process"
 import { createDecipheriv } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import { homedir as osHomedir } from "node:os"
 import { join } from "node:path"
 import * as browserDefault from "./browser.mjs"
@@ -195,30 +195,67 @@ function jwtClaims(token) {
   }
 }
 
-// readDesktopCredential 在磁盘上解出桌面端登录态，返回 { key, accountId, username, source }。
-async function readDesktopCredential({ homedir = osHomedir(), platform = process.platform, env = process.env, readFileImpl, dpapiImpl, nowMs, keyCache } = {}) {
+// decryptAccountRecord 解桌面端 2.x 的账号记录：文件是 base64 包着的 v10 帧，
+// 解开后是 { version, environment, token, user, refreshedAt }。
+function decryptAccountRecord(keyBuf, text) {
+  const raw = Buffer.from(String(text).trim(), "base64")
+  return decryptSessionWithKey(keyBuf, raw)
+}
+
+// 2.x 的账号记录：主密钥在 electron/Local State，会话是 agh/account/*.enc
+// （base64 包着的 v10 帧）。读不到就返回 undefined，由主流程统一报告。
+async function readModernCredential(dir, { readFile, readdir, dpapiImpl, keyCache, problems, credentialOf }) {
+  const statePath = join(dir, "electron", "Local State")
+  let keyBlob
+  try {
+    const state = JSON.parse(readFile(statePath).toString("utf8"))
+    keyBlob = parseEncryptedKey(state?.os_crypt?.encrypted_key ?? "")
+  } catch (error) {
+    if (error?.code !== "ENOENT") problems.push(`${statePath}（${error?.message ?? "读取失败"}）`)
+    return undefined
+  }
+  let names
+  try {
+    names = readdir(join(dir, "agh", "account")).filter((name) => name.endsWith(".enc"))
+  } catch (error) {
+    if (error?.code !== "ENOENT") problems.push(`${join(dir, "agh", "account")}（${error?.message ?? "读取失败"}）`)
+    return undefined
+  }
+  for (const name of names) {
+    const sessionPath = join(dir, "agh", "account", name)
+    let session
+    try {
+      let key = keyCache?.get(statePath)
+      if (!key) {
+        key = await (dpapiImpl ?? ((blob) => dpapiUnprotect(blob)))(keyBlob)
+        keyCache?.set(statePath, key)
+      }
+      session = decryptAccountRecord(key, readFile(sessionPath).toString("utf8"))
+    } catch (error) {
+      problems.push(`${sessionPath}（解密失败：${error?.message ?? "未知"}）`)
+      continue
+    }
+    const cred = credentialOf(session, sessionPath, siteFromEnvironment(session?.environment))
+    if (cred) return cred
+  }
+  return undefined
+}
+
+// readDesktopCredential 在磁盘上解出桌面端登录态，返回 { key, accountId, username, source, site }。
+// 兼容两代：旧版（Local State + code-auth-session.v1）与 2.x（electron/Local State +
+// agh/account/<id>.enc，可能有多个账号）。
+async function readDesktopCredential({ homedir = osHomedir(), platform = process.platform, env = process.env, readFileImpl, readdirImpl, dpapiImpl, nowMs, keyCache } = {}) {
   // 平台检查前置：macOS/Linux 走不到 DPAPI，先在读盘前给出明确指引，
   // 而不是让 encrypted_key 形状检查抢先把错误说糊。
   if (platform !== "win32") {
     throw new Error("桌面端会话解密目前仅支持 Windows；请改用「粘贴 accessToken」方式")
   }
   const readFile = readFileImpl ?? ((path) => readFileSync(path))
+  const readdir = readdirImpl ?? ((path) => readdirSync(path))
   const dataDirs = [join(env.APPDATA ?? join(homedir, "AppData", "Roaming"), "AgnesCode")]
 
   const problems = []
-  for (const dir of dataDirs) {
-    const statePath = join(dir, "Local State")
-    const sessionPath = join(dir, "code-auth-session.v1")
-    let keyBlob, raw
-    try {
-      const state = JSON.parse(readFile(statePath).toString("utf8"))
-      keyBlob = parseEncryptedKey(state?.os_crypt?.encrypted_key ?? "")
-      raw = readFile(sessionPath)
-    } catch (error) {
-      // ENOENT = 这台机器上没有 Agnes Code；其它读盘错误要留痕。
-      if (error?.code !== "ENOENT") problems.push(`${dir}（${error?.message ?? "读取失败"}）`)
-      continue
-    }
+  const tryDecrypt = async (statePath, keyBlob, raw, sessionPath, siteHint) => {
     // 同一次登录里主密钥解出一次就缓存：轮询时不必每 2 秒再起一次 PowerShell。
     let key = keyCache?.get(statePath)
     if (!key) {
@@ -227,30 +264,51 @@ async function readDesktopCredential({ homedir = osHomedir(), platform = process
         key = await dpapi(keyBlob)
         keyCache?.set(statePath, key)
       } catch (error) {
-        problems.push(`${dir}（解密失败：${error?.message ?? "未知"}）`)
-        continue
+        problems.push(`${statePath}（解密失败：${error?.message ?? "未知"}）`)
+        return undefined
       }
     }
-    let session
     try {
-      session = decryptSessionWithKey(key, raw)
+      return decryptSessionWithKey(key, raw)
     } catch (error) {
       // 缓存的主密钥解不开这份帧（文件被别的用户/实例重写过）：丢掉缓存下次重解。
       keyCache?.delete(statePath)
-      problems.push(`${dir}（解密失败：${error?.message ?? "未知"}）`)
-      continue
+      problems.push(`${sessionPath}（解密失败：${error?.message ?? "未知"}）`)
+      return undefined
     }
-    if (typeof session?.accessToken !== "string" || !session.accessToken.trim()) {
-      problems.push(`${dir}（会话里没有 accessToken）`)
-      continue
+  }
+  const credentialOf = (session, sessionPath, site) => {
+    const token = typeof session?.accessToken === "string" ? session.accessToken
+      : typeof session?.token === "string" ? session.token : ""
+    if (!token.trim()) {
+      problems.push(`${sessionPath}（会话里没有 accessToken）`)
+      return undefined
     }
-    if (isExpiredJwt(session.accessToken, nowMs)) {
+    if (isExpiredJwt(token, nowMs)) {
       throw Object.assign(new Error("Agnes Code 登录已过期，请打开 Agnes Code 重新登录后重试"), { code: "expired" })
     }
-    const username = typeof session.userInfo?.username === "string" && session.userInfo.username.trim()
-      ? session.userInfo.username.trim()
-      : undefined
-    return { key: session.accessToken.trim(), accountId: username, username, source: sessionPath }
+    const username = firstNonEmpty(session?.userInfo?.username, session?.user?.username) || undefined
+    return { key: token.trim(), accountId: username, username, source: sessionPath, site }
+  }
+
+  for (const dir of dataDirs) {
+    // 旧版：会话文件在 userData 根目录。
+    const legacyState = join(dir, "Local State")
+    const legacySession = join(dir, "code-auth-session.v1")
+    try {
+      const state = JSON.parse(readFile(legacyState).toString("utf8"))
+      const keyBlob = parseEncryptedKey(state?.os_crypt?.encrypted_key ?? "")
+      const session = await tryDecrypt(legacyState, keyBlob, readFile(legacySession), legacySession)
+      const cred = session ? credentialOf(session, legacySession, "com") : undefined
+      if (cred) return cred
+    } catch (error) {
+      // ENOENT = 这台机器上没有旧版数据；其它读盘错误要留痕。
+      if (error?.code !== "ENOENT") problems.push(`${legacySession}（${error?.message ?? "读取失败"}）`)
+    }
+
+    // 2.x：主密钥在 electron/Local State，账号记录是 agh/account/*.enc（base64 的 v10 帧）。
+    const modern = await readModernCredential(dir, { readFile, readdir, dpapiImpl, keyCache, problems, credentialOf })
+    if (modern) return modern
   }
 
   const detail = problems.length ? `：${problems.join("；")}` : ""
@@ -265,16 +323,25 @@ async function readDesktopCredential({ homedir = osHomedir(), platform = process
   )
 }
 
-async function fetchModels(key, fetchImpl) {
-  return await fetchImpl(MODELS_URL, {
+// 国际站（.com）与中国站（.cn）网关不同：桌面端 2.x 的账号记录里写明 environment，
+// 中国站账号必须走 .cn 网关，否则 401。按站点各归一个 provider，loader/usage 据此选 host。
+const SITES = {
+  com: { provider: ID, gateway: "https://api-agnes-code.agnes-ai.com/v1", points: "https://api.agnes-ai.com" },
+  cn: { provider: "agnes-code-cn", gateway: "https://api-agnes-code.agnes-ai.cn/v1", points: "https://api-agnes-code.agnes-ai.cn" },
+}
+const siteOf = (site) => (site === "cn" ? SITES.cn : SITES.com)
+const siteFromEnvironment = (environment) => (/agnes-ai\.cn\b/.test(String(environment ?? "")) ? "cn" : "com")
+
+async function fetchModels(key, fetchImpl, site = "com") {
+  return await fetchImpl(`${siteOf(site).gateway}/models`, {
     headers: { authorization: `Bearer ${key}`, accept: "application/json" },
     signal: AbortSignal.timeout(15000),
     redirect: "error",
   })
 }
 
-async function fetchBalance(key, fetchImpl) {
-  return await fetchImpl(POINTS_API_BASE + BALANCE_PATH, {
+async function fetchBalance(key, fetchImpl, site = "com") {
+  return await fetchImpl(siteOf(site).points + BALANCE_PATH, {
     headers: { authorization: `Bearer ${key}`, accept: "application/json" },
     signal: AbortSignal.timeout(15000),
     redirect: "error",
@@ -282,13 +349,15 @@ async function fetchBalance(key, fetchImpl) {
 }
 
 // authResult 把解出的桌面端会话变成 magpie 的登录结果：带 key 会被存成 API key，
-// metadata 整份留给 loader / usage / checkin。
+// metadata 整份留给 loader / usage / checkin。中国站账号存到 agnes-code-cn 下。
 function authResult(cred) {
+  const site = cred.site === "cn" ? "cn" : "com"
   return {
     type: "success",
     key: cred.key,
     accountId: cred.accountId,
-    metadata: { username: cred.username, source: cred.source, method: "desktop" },
+    ...(site === "cn" ? { provider: SITES.cn.provider } : {}),
+    metadata: { username: cred.username, source: cred.source, method: "desktop", site },
   }
 }
 
@@ -404,11 +473,11 @@ function reasonOf(error) {
     : "本机没有读到 Agnes Code 桌面端登录态"
 }
 
-function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFileImpl, dpapiImpl, homedir = osHomedir(), platform = process.platform, sleepImpl, nowMsImpl = () => Date.now(), browserModule = browserDefault } = {}) {
+function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFileImpl, readdirImpl, dpapiImpl, homedir = osHomedir(), platform = process.platform, sleepImpl, nowMsImpl = () => Date.now(), browserModule = browserDefault } = {}) {
   const sleep = sleepImpl ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
 
-  async function readBalance(key) {
-    const res = await fetchBalance(key, fetchImpl)
+  async function readBalance(key, site = "com") {
+    const res = await fetchBalance(key, fetchImpl, site)
     if (res.status === 401 || res.status === 403) {
       throw Object.assign(new Error(`Agnes 拒绝了这份凭据（HTTP ${res.status}），请重新登录 Agnes Code`), { signIn: "expired" })
     }
@@ -426,7 +495,14 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
       cfg.provider[ID] ??= {
         name: "Agnes",
         npm: "@ai-sdk/openai-compatible", // OpenAI chat completions；网关在 baseURL 后拼 /chat/completions
-        api: CHAT_GATEWAY_BASE,
+        api: SITES.com.gateway,
+        models: bootstrapRows(),
+      }
+      // 桌面端 2.x 登录中国站时账号归到这里（网关不同，不能共用 .com 的 provider）。
+      cfg.provider[SITES.cn.provider] ??= {
+        name: "Agnes（中国站）",
+        npm: "@ai-sdk/openai-compatible",
+        api: SITES.cn.gateway,
         models: bootstrapRows(),
       }
     },
@@ -490,7 +566,7 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
             }
             // 主密钥在同一次登录里只解一次（轮询不再每 2 秒起一次 PowerShell）。
             const keyCache = new Map()
-            const read = () => probeDesktopCredential({ readFileImpl, dpapiImpl, homedir, platform, env, nowMs: nowMsImpl(), keyCache })
+            const read = () => probeDesktopCredential({ readFileImpl, readdirImpl, dpapiImpl, homedir, platform, env, nowMs: nowMsImpl(), keyCache })
             const probe = await read()
             if (probe.cred) {
               return {
@@ -554,16 +630,17 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
       async loader(getAuth) {
         const auth = await getAuth()
         if (auth?.type !== "api" || !auth.key) return {}
-        return { baseURL: CHAT_GATEWAY_BASE, apiKey: auth.key }
+        return { baseURL: siteOf(auth.metadata?.site).gateway, apiKey: auth.key }
       },
       // 免费档「每日登录送 600」由服务端随当日会话发放；这里显示真实积分余额，
       // 读取不计费。
       async usage(getAuth) {
         const auth = await getAuth()
         if (auth?.type !== "api" || !auth.key) return {}
+        const site = auth.metadata?.site
         let balance
         try {
-          balance = await readBalance(auth.key)
+          balance = await readBalance(auth.key, site)
         } catch (error) {
           if (error?.signIn === "expired") {
             return { error: error.message, signIn: "expired", windows: [] }
@@ -587,20 +664,21 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
       async checkin(getAuth) {
         const auth = await getAuth()
         if (auth?.type !== "api" || !auth.key) return {}
+        const site = auth.metadata?.site
         let before
         try {
-          before = await readBalance(auth.key)
+          before = await readBalance(auth.key, site)
         } catch (error) {
           if (error?.signIn === "expired") throw error
           return { outcome: "failed", message: error?.message ?? "积分余额读取失败" }
         }
         // 会话活跃 touch：与桌面端启动时同类只读请求。
-        await fetchModels(auth.key, fetchImpl).catch(() => null)
-        await fetchBalance(auth.key, fetchImpl).catch(() => null)
+        await fetchModels(auth.key, fetchImpl, site).catch(() => null)
+        await fetchBalance(auth.key, fetchImpl, site).catch(() => null)
         await sleep(2500)
         let after
         try {
-          after = await readBalance(auth.key)
+          after = await readBalance(auth.key, site)
         } catch (error) {
           if (error?.signIn === "expired") throw error
           return { outcome: "failed", message: error?.message ?? "积分余额读取失败" }
@@ -656,6 +734,10 @@ export const _internal = {
   bootstrapRows,
   parseEncryptedKey,
   decryptSessionWithKey,
+  decryptAccountRecord,
+  SITES,
+  siteOf,
+  siteFromEnvironment,
   dpapiUnprotect,
   readDesktopCredential,
   probeDesktopCredential,
