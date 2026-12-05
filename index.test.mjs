@@ -485,9 +485,15 @@ test("config hook declares the chat-completions provider without clobbering user
   const plugin = createPlugin()
   const cfg = {}
   await plugin.config(cfg)
+  assert.equal(cfg.provider[ID].name, "Agnes Code")
   assert.equal(cfg.provider[ID].npm, "@ai-sdk/openai-compatible")
   assert.equal(cfg.provider[ID].api, CHAT_GATEWAY_BASE)
   assert.ok(cfg.provider[ID].models["agnes-3.0-flash"])
+
+  // 旧默认名升级；用户自定义的名字保留。
+  const legacy = { provider: { [ID]: { name: "Agnes" } } }
+  await plugin.config(legacy)
+  assert.equal(legacy.provider[ID].name, "Agnes Code")
 
   const existing = { provider: { [ID]: { name: "mine" } } }
   await plugin.config(existing)

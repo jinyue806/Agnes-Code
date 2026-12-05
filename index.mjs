@@ -493,18 +493,21 @@ function createPlugin({ fetchImpl = globalThis.fetch, env = process.env, readFil
       cfg.provider ??= {}
       // ??= 保留用户在 plugins.json 里自己配置的同名供应商。
       cfg.provider[ID] ??= {
-        name: "Agnes",
+        name: "Agnes Code",
         npm: "@ai-sdk/openai-compatible", // OpenAI chat completions；网关在 baseURL 后拼 /chat/completions
         api: SITES.com.gateway,
         models: bootstrapRows(),
       }
+      // 旧默认名升级成「Agnes Code」；用户自己改过的名字不动。
+      if (cfg.provider[ID].name === "Agnes") cfg.provider[ID].name = "Agnes Code"
       // 桌面端 2.x 登录中国站时账号归到这里（网关不同，不能共用 .com 的 provider）。
       cfg.provider[SITES.cn.provider] ??= {
-        name: "Agnes（中国站）",
+        name: "Agnes Code（中国站）",
         npm: "@ai-sdk/openai-compatible",
         api: SITES.cn.gateway,
         models: bootstrapRows(),
       }
+      if (cfg.provider[SITES.cn.provider].name === "Agnes（中国站）") cfg.provider[SITES.cn.provider].name = "Agnes Code（中国站）"
     },
 
     auth: {
